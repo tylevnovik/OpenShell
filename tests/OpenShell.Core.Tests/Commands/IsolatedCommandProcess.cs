@@ -5,44 +5,59 @@ namespace OpenShell.Core.Tests.Commands;
 /// <summary>测试子进程不使用通用程序名。释放时只处理自己创建的进程和临时文件。</summary>
 internal sealed class IsolatedCommandProcess : IDisposable
 {
+    private const string Host = "OpenShell.ProcessFixture";
+    private static readonly string[] Companions = [Host + ".dll", Host + ".deps.json", Host + ".runtimeconfig.json"];
     private readonly DirectoryInfo _directory;
     private readonly string _path;
     public Process Child { get; }
     public string Name { get; }
 
-    public IsolatedCommandProcess(bool shortLived = false)
+    public static async Task<IsolatedCommandProcess> StartAsync(bool shortLived = false)
+    {
+        var worker = new IsolatedCommandProcess(shortLived);
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ready = await worker.Child.StandardOutput.ReadLineAsync(deadline.Token);
+            if (!int.TryParse(ready, out int pid) || pid != worker.Child.Id || worker.Child.HasExited)
+                throw new InvalidOperationException("Test child failed to confirm its own PID.");
+            return worker;
+        }
+        catch
+        {
+            worker.Dispose();
+            throw;
+        }
+    }
+
+    private IsolatedCommandProcess(bool shortLived)
     {
         // Linux 的进程短名可能只保留前 15 字节，在这个范围内保留随机部分。
         Name = "osh" + Guid.NewGuid().ToString("N")[..12];
         _directory = Directory.CreateTempSubdirectory("openshell-child-");
-        _path = Path.Combine(_directory.FullName, Name + (OperatingSystem.IsWindows() ? ".exe" : ""));
+        var extension = OperatingSystem.IsWindows() ? ".exe" : "";
+        _path = Path.Combine(_directory.FullName, Name + extension);
         try
         {
+            // 只重命名 SDK 生成的独立入口，保留它绑定的托管文件名，避免依赖宿主系统工具的分发方式。
+            File.Copy(Path.Combine(AppContext.BaseDirectory, Host + extension), _path);
+            foreach (var file in Companions)
+                File.Copy(Path.Combine(AppContext.BaseDirectory, file), Path.Combine(_directory.FullName, file));
+            if (!OperatingSystem.IsWindows())
+                File.SetUnixFileMode(_path, UnixFileMode.UserRead | UnixFileMode.UserExecute);
             var start = new ProcessStartInfo(_path)
             {
                 UseShellExecute = false,
                 CreateNoWindow = true,
+                RedirectStandardOutput = true,
                 WorkingDirectory = _directory.FullName
             };
-            if (OperatingSystem.IsWindows())
-            {
-                File.Copy(Path.Combine(Environment.SystemDirectory, "ping.exe"), _path);
-                start.ArgumentList.Add("-n");
-                start.ArgumentList.Add(shortLived ? "2" : "60");
-                start.ArgumentList.Add("127.0.0.1");
-            }
-            else
-            {
-                File.Copy(File.Exists("/bin/sleep") ? "/bin/sleep" : "/usr/bin/sleep", _path);
-                File.SetUnixFileMode(_path, UnixFileMode.UserRead | UnixFileMode.UserExecute);
-                start.ArgumentList.Add(shortLived ? "1" : "60");
-            }
+            start.ArgumentList.Add(shortLived ? "short" : "long");
             Child = Process.Start(start) ?? throw new InvalidOperationException("Cannot start test child.");
         }
         catch
         {
-            File.Delete(_path);
-            _directory.Delete();
+            RemoveFixture();
             throw;
         }
     }
@@ -72,12 +87,18 @@ internal sealed class IsolatedCommandProcess : IDisposable
             if (!Child.HasExited) Child.Kill();
             if (!Child.WaitForExit(5000)) throw new TimeoutException("Test child did not exit.");
         }
+        RemoveFixture();
+    }
+
+    private void RemoveFixture()
+    {
         // Windows 进程已退出时系统仍可能短暂持有映像文件，超出等待时间后保留清理错误。
         for (int attempt = 0; ; attempt++)
         {
             try
             {
                 File.Delete(_path);
+                foreach (var file in Companions) File.Delete(Path.Combine(_directory.FullName, file));
                 _directory.Delete();
                 return;
             }

@@ -38,7 +38,7 @@ public class WaitProcessCommandTests
     public async Task Execute_WaitsForExitedProcess()
     {
         // 启动一个短时进程，等它退出，再调用 Wait-Process（通过 PID）。
-        using var child = new IsolatedCommandProcess(shortLived: true);
+        using var child = await IsolatedCommandProcess.StartAsync(shortLived: true);
         var proc = child.Child;
         // 等进程退出。
         await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -56,7 +56,7 @@ public class WaitProcessCommandTests
     {
         // 启动一个长期进程，设超时为 2 秒，应在超时后写错误。
         // Timeout=2（而非 1）给进程更多稳定时间，避免并行测试负载下的 flaky 失败。
-        using var child = new IsolatedCommandProcess();
+        using var child = await IsolatedCommandProcess.StartAsync();
         var proc = child.Child;
         proc.HasExited.Should().BeFalse();
 
@@ -88,7 +88,7 @@ public class WaitProcessCommandTests
     [Fact]
     public async Task Execute_ByName_WaitsForExit()
     {
-        using var child = new IsolatedCommandProcess(shortLived: true);
+        using var child = await IsolatedCommandProcess.StartAsync(shortLived: true);
         var proc = child.Child;
         var name = child.OwnedName();
 
@@ -105,7 +105,7 @@ public class WaitProcessCommandTests
     [Fact]
     public async Task Execute_AlreadyExited_DoesNotTimeout()
     {
-        using var child = new IsolatedCommandProcess(shortLived: true);
+        using var child = await IsolatedCommandProcess.StartAsync(shortLived: true);
         var proc = child.Child;
         await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -122,8 +122,8 @@ public class WaitProcessCommandTests
     [Fact]
     public async Task Execute_MultipleIds_AllWaited()
     {
-        using var first = new IsolatedCommandProcess(shortLived: true);
-        using var second = new IsolatedCommandProcess(shortLived: true);
+        using var first = await IsolatedCommandProcess.StartAsync(shortLived: true);
+        using var second = await IsolatedCommandProcess.StartAsync(shortLived: true);
         var p1 = first.Child;
         var p2 = second.Child;
         await p1.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -141,7 +141,7 @@ public class WaitProcessCommandTests
     [Fact]
     public async Task Execute_NoTimeout_WaitsIndefinitelyForExited()
     {
-        using var child = new IsolatedCommandProcess(shortLived: true);
+        using var child = await IsolatedCommandProcess.StartAsync(shortLived: true);
         var proc = child.Child;
         await proc.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5));
 

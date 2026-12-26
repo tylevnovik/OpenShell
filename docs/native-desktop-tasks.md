@@ -62,6 +62,7 @@
 | [x] | T-855 | P0 | 810 | 隔离 Stop 和 Wait 的测试进程，DesktopProcessComplianceTests、干净源码并行验证。 |
 | [x] | T-856 | P1 | 833 | 等待兼容窗口真实渲染，DesktopScreenshotComplianceTests、两种尺寸截图和跨平台复验。 |
 | [x] | T-857 | P2 | 854 | MSBuild 与 Cargo 编码一致。CargoDiagnosticsUseUtf8、中文路径编译日志。 |
+| [x] | T-858 | P0 | 855 | 独立的跨平台测试子进程。DesktopProcessComplianceTests、Stop/Wait-Process 及 GitHub Linux 复验。 |
 
 ## 变更日志
 
@@ -120,3 +121,6 @@
 - 2026-12-26　T-857 开始。encoding-base 通过原有 2 项，编码契约待启用。
 - 2026-12-26　T-857 完成。encoding-red 复现编码参数缺失。win-verified 的发行契约通过，fresh-verified 中两个 Rust 包的编译行都完整显示“源码 check”。
 - 2026-12-26　T-811 完成。全 58 项完成，合规测试无待处理跳过。Windows 与 WSL Ubuntu 各自 Debug、Release 每组 2,238 通过，0 失败、0 跳过。独立中文目录 Release 复验 2,238 项通过。Rust 每个配置 31 项，D3D11 原生回放 35 个场景。ZIP、tar.gz 和实际启动目录的 13 个文件逐项一致。
+- 2026-12-26　T-858 待处理。发布 v0.1.0-alpha.2 时 GitHub Ubuntu 26.04 的进程测试出现 4 项失败，暂不打标签。
+- 2026-12-26　T-858 开始。fixture-base 1 项通过，1 项按新契约待实现。
+- 2026-12-26　T-858 完成。fixture-red 复现旧入口无法回报 PID，fixture-green 2 项通过，fixture-linux 25 项通过。Windows 两种配置各 2,239 项通过，零跳过。发布标签以修复后 GitHub Linux 复验通过为条件。

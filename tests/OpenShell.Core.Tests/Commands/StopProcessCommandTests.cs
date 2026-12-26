@@ -53,8 +53,8 @@ public class StopProcessCommandTests
     [Fact]
     public async Task Execute_ByName_KillsAndNoOutputWithoutPassThru()
     {
-        using var sibling = new IsolatedCommandProcess();
-        using var child = new IsolatedCommandProcess();
+        using var sibling = await IsolatedCommandProcess.StartAsync();
+        using var child = await IsolatedCommandProcess.StartAsync();
         var proc = child.Child;
         var name = child.OwnedName();
         var cmd = new StopProcessCommand();
@@ -77,7 +77,7 @@ public class StopProcessCommandTests
     [Fact]
     public async Task Execute_ById_KillsAndNoOutputWithoutPassThru()
     {
-        using var child = new IsolatedCommandProcess();
+        using var child = await IsolatedCommandProcess.StartAsync();
         var proc = child.Child;
         var cmd = new StopProcessCommand();
         var args = new StopProcessCommand.Args(Id: new[] { proc.Id });
@@ -96,7 +96,7 @@ public class StopProcessCommandTests
     [Fact]
     public async Task Execute_PassThru_YieldsItemBeforeKill()
     {
-        using var child = new IsolatedCommandProcess();
+        using var child = await IsolatedCommandProcess.StartAsync();
         var proc = child.Child;
         var cmd = new StopProcessCommand();
         var args = new StopProcessCommand.Args(Id: new[] { proc.Id }, PassThru: true);
@@ -116,7 +116,7 @@ public class StopProcessCommandTests
     [Fact]
     public async Task Execute_Force_KillsEntireTree()
     {
-        using var child = new IsolatedCommandProcess();
+        using var child = await IsolatedCommandProcess.StartAsync();
         var proc = child.Child;
         var cmd = new StopProcessCommand();
         var args = new StopProcessCommand.Args(Id: new[] { proc.Id }, Force: true);
@@ -131,7 +131,7 @@ public class StopProcessCommandTests
     [Fact]
     public async Task Execute_PassThru_ItemHasExpectedFields()
     {
-        using var child = new IsolatedCommandProcess();
+        using var child = await IsolatedCommandProcess.StartAsync();
         var proc = child.Child;
         var cmd = new StopProcessCommand();
         var args = new StopProcessCommand.Args(Id: new[] { proc.Id }, PassThru: true);
@@ -150,8 +150,8 @@ public class StopProcessCommandTests
     public async Task Execute_ByMultipleIds_AllKilled()
     {
         // 启动 2 个测试进程。
-        using var first = new IsolatedCommandProcess();
-        using var second = new IsolatedCommandProcess();
+        using var first = await IsolatedCommandProcess.StartAsync();
+        using var second = await IsolatedCommandProcess.StartAsync();
         var p1 = first.Child;
         var p2 = second.Child;
         var cmd = new StopProcessCommand();

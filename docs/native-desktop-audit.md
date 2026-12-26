@@ -243,3 +243,11 @@ cargo run --locked --release -p openshell-workspace --example large_listing
 单次全解决方案统计由 Core 1,989 项、兼容界面和交付契约 88 项、兼容截图 3 项、集成 15 项、文件系统 39 项、远程 104 项组成。单独重跑的覆盖率、截图与 Rust 用例未重复计入该总数。
 
 本地 `0.1.0-alpha` 的 Windows x64 便携包未经代码签名。每次重新构建可能因链接时间和压缩包元数据得到不同的摘要，校验时请使用当前包对应的 `.sha256`。
+
+## 发布复验
+
+ND-053 / P0　[CI #10 的 Ubuntu 任务](https://github.com/tylevnovik/OpenShell/actions/runs/51970775544/job/160684947096) 在提交 5694847 上运行，进程名称核对失败 3 项，2 秒超时测试约 0.2 秒即返回。Windows 和本机 Ubuntu 24.04 在相同用例通过。测试复制并改名系统 sleep 或 ping，无法确认这个副本已正常进入等待状态。改用只在测试项目编译的子进程，由子进程报告就绪 PID，保留唯一名称和所有权核验。
+
+ND-053　处理范围限进程测试及其专用宿主，不修改 Stop-Process 和 Wait-Process 的用户行为。
+
+ND-053　已将专属子进程加入测试依赖。启动时核验 PID，按名操作前再核对唯一匹配，父进程清理也只操作自己创建的进程与文件。Windows Debug、Release 构建均为 0 警告 0 错误，各 2,239 项通过。WSL Ubuntu 上相关 25 项通过。对应的 GitHub Ubuntu 作业由 main 推送触发，结果见[发布前的 CI](https://github.com/tylevnovik/OpenShell/actions/workflows/ci.yml)。

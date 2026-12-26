@@ -28,6 +28,7 @@
     <ProjectReference Include="..\..\src\OpenShell.Providers.FileSystem\OpenShell.Providers.FileSystem.csproj" />
     <ProjectReference Include="..\..\src\OpenShell.Providers.Variables\OpenShell.Providers.Variables.csproj" />
     <ProjectReference Include="..\OpenShell.TestUtils\OpenShell.TestUtils.csproj" />
+    <ProjectReference Include="..\OpenShell.ProcessFixture\OpenShell.ProcessFixture.csproj" />
     <!-- T-301: CLI 进程级 E2E 测试需要 openshell-cli.exe 已构建。ReferenceOutputAssembly=false
          确保不引入程序集引用，仅触发构建依赖。 -->
     <ProjectReference Include="..\..\src\OpenShell.Cli.Host\OpenShell.Cli.Host.csproj" ReferenceOutputAssembly="false" />

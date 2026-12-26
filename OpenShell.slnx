@@ -14,6 +14,7 @@
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/OpenShell.TestUtils/OpenShell.TestUtils.csproj" />
+    <Project Path="tests/OpenShell.ProcessFixture/OpenShell.ProcessFixture.csproj" />
     <Project Path="tests/OpenShell.Core.Tests/OpenShell.Core.Tests.csproj" />
     <Project Path="tests/OpenShell.Providers.FileSystem.Tests/OpenShell.Providers.FileSystem.Tests.csproj" />
     <Project Path="tests/OpenShell.Providers.Remote.Tests/OpenShell.Providers.Remote.Tests.csproj" />
