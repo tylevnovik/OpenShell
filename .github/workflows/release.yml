@@ -1,6 +1,6 @@
 # ADR-0032 §11: Release workflow. Triggered by git tag v*.
-# Builds single-file self-contained binaries for all 6 RIDs, generates SHA256SUMS,
-# and uploads to GitHub Release. NuGet packages pushed to nuget.org (if API key set).
+# 按目标平台打包命令引擎与原生或兼容桌面，生成 SHA256SUMS。
+# 草稿发布仍由原发布流程处理。
 name: release
 
 on:
@@ -28,44 +28,43 @@ jobs:
           # D-508: 与 ci.yml 安装的 SDK 版本线保持一致。
           dotnet-version: '10.0.x'
 
-      - name: Publish CLI
-        # D-508: 显式 bash——Windows runner 默认 pwsh 无法展开 ${GITHUB_REF_NAME#v}。
-        shell: bash
-        run: >
-          dotnet publish src/OpenShell.Cli.Host/OpenShell.Cli.Host.csproj
-          -c Release
-          -r ${{ matrix.rid }}
-          -o artifacts/dist/${{ matrix.rid }}
-          -p:Version=${GITHUB_REF_NAME#v}
-          --self-contained
+      - name: Configure native build
+        if: matrix.rid == 'win-x64'
+        shell: pwsh
+        run: |
+          rustup show active-toolchain
+          rustc -Vv
+          python --version
 
-      - name: Publish GUI
+      - name: Publish native desktop and engine
+        if: matrix.rid == 'win-x64'
         shell: bash
-        run: >
-          dotnet publish src/OpenShell.Gui.Host/OpenShell.Gui.Host.csproj
-          -c Release
-          -r ${{ matrix.rid }}
-          -o artifacts/dist/${{ matrix.rid }}
-          -p:Version=${GITHUB_REF_NAME#v}
-          --self-contained
+        run: python packaging/windows.py --output artifacts/stage --version "${GITHUB_REF_NAME#v}" --tar
 
-      - name: Stage binaries
+      - name: Publish compatible desktop and engine
+        if: matrix.rid != 'win-x64'
         shell: bash
         run: |
+          dotnet publish src/OpenShell.Gui.Host/OpenShell.Gui.Host.csproj \
+            -c Release -r "${{ matrix.rid }}" -o "artifacts/dist/${{ matrix.rid }}" \
+            -p:Version="${GITHUB_REF_NAME#v}" --self-contained
           mkdir -p artifacts/stage
-          cd artifacts/dist/${{ matrix.rid }}
-          if [ "${{ contains(matrix.rid, 'win') }}" = "true" ]; then
-            tar -czf ../../stage/openshell-${GITHUB_REF_NAME#v}-${{ matrix.rid }}.tar.gz openshell-cli.exe openshell-gui.exe
+          cd "artifacts/dist/${{ matrix.rid }}"
+          archive="../../stage/openshell-${GITHUB_REF_NAME#v}-${{ matrix.rid }}.tar.gz"
+          if [ "${{ matrix.rid }}" = "win-arm64" ]; then
+            tar -czf "$archive" openshell-cli.exe openshell-gui.exe ThirdPartyNotices.md
           else
-            tar -czf ../../stage/openshell-${GITHUB_REF_NAME#v}-${{ matrix.rid }}.tar.gz openshell-cli openshell-gui
             chmod +x openshell-cli openshell-gui
+            tar -czf "$archive" openshell-cli openshell-gui ThirdPartyNotices.md
           fi
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: dist-${{ matrix.rid }}
-          path: artifacts/stage/*
+          path: |
+            artifacts/stage/*.tar.gz
+            artifacts/stage/*.zip
 
   release:
     name: create release + checksums
@@ -84,7 +83,7 @@ jobs:
       - name: Generate SHA256SUMS
         working-directory: artifacts/stage
         run: |
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.zip > SHA256SUMS
           cat SHA256SUMS
 
       - name: Create GitHub Release
@@ -92,6 +91,7 @@ jobs:
         with:
           files: |
             artifacts/stage/*.tar.gz
+            artifacts/stage/*.zip
             artifacts/stage/SHA256SUMS
           generate_release_notes: true
           draft: true

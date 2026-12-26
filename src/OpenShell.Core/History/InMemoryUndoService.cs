@@ -55,7 +55,7 @@ public sealed class InMemoryUndoService : IUndoService
             var recent = _journal.ReadRecentAsync(_capacity).AsTask().GetAwaiter().GetResult();
             foreach (var entry in recent)
             {
-                if (!entry.IsUndone)
+                if (!entry.IsUndone && entry.Undo is not null)
                 {
                     _undoStack.Add(entry);
                 }
@@ -71,7 +71,7 @@ public sealed class InMemoryUndoService : IUndoService
     {
         lock (_lock)
         {
-            _undoStack.Add(entry);
+            if (entry.Undo is not null) _undoStack.Add(entry);
             // 超出容量: 丢弃栈底最旧条目。
             if (_undoStack.Count > _capacity)
             {
@@ -137,7 +137,7 @@ public sealed class InMemoryUndoService : IUndoService
 
         lock (_lock)
         {
-            _undoStack.Add(entry);
+            if (entry.Undo is not null) _undoStack.Add(entry);
             if (_undoStack.Count > _capacity)
             {
                 _undoStack.RemoveAt(0);
@@ -145,6 +145,19 @@ public sealed class InMemoryUndoService : IUndoService
             // 新操作追加后清空 Redo 栈 (ADR-0020 §8)。
             _redoStack.Clear();
         }
+    }
+
+    /// <inheritdoc />
+    public async Task RestoreTrashAsync(Guid trashId, CancellationToken ct = default)
+    {
+        await _trash.RestoreAsync(trashId, ct).ConfigureAwait(false);
+        lock (_lock)
+        {
+            _undoStack.RemoveAll(entry => entry.Restores(trashId));
+            // 独立还原是新操作，不能再重做之前的删除或解压。
+            _redoStack.Clear();
+        }
+        await _journal.MarkRestoredAsync(trashId, CancellationToken.None).ConfigureAwait(false);
     }
 
     /// <inheritdoc />
@@ -199,7 +212,7 @@ public sealed class InMemoryUndoService : IUndoService
 
                 // 检查反向操作结果: 失败时不挪到 redo 栈, 不调 MarkUndoneAsync, 写 ErrorRecord 后 break。
                 // 修复原 bug: ExecuteReverseOperationAsync 丢弃 OperationResult 返回值导致失败被静默吞掉。
-                if (!reverseResult.IsSuccess)
+                if (reverseResult.Status != OperationStatus.Success)
                 {
                     var firstErr = reverseResult.Errors.FirstOrDefault();
                     var ex = firstErr?.Exception
@@ -213,12 +226,17 @@ public sealed class InMemoryUndoService : IUndoService
                 }
 
                 // 标记 journal 中该 entry 为已 Undo。
-                await _journal.MarkUndoneAsync(entry.EntryId, ct).ConfigureAwait(false);
+                await _journal.MarkUndoneAsync(entry.EntryId, CancellationToken.None).ConfigureAwait(false);
 
+                // 桌面打包和解压在撤销时已收纳整份产物，重做应恢复该版本，不能重读可能改变的源。
+                var undone = entry;
+                if (entry.Operation is "compress" or "extract" &&
+                    reverseResult.JournalEntry?.Parameters.TryGetValue("trashId", out var backup) == true)
+                    undone = entry with { Parameters = new Dictionary<string, string> { ["archiveBackup"] = backup } };
                 lock (_lock)
                 {
                     _undoStack.Remove(entry);
-                    _redoStack.Add(entry);
+                    _redoStack.Add(undone);
                     if (_redoStack.Count > _capacity)
                     {
                         _redoStack.RemoveAt(0);
@@ -285,7 +303,7 @@ public sealed class InMemoryUndoService : IUndoService
 
                 // 检查正向操作结果: 失败时不挪回 undo 栈, 不调 MarkRedoneAsync, 写 ErrorRecord 后 break。
                 // 修复原 bug: ExecuteForwardOperationAsync 丢弃 OperationResult 返回值导致失败被静默吞掉。
-                if (!forwardResult.IsSuccess)
+                if (forwardResult.Status != OperationStatus.Success)
                 {
                     var firstErr = forwardResult.Errors.FirstOrDefault();
                     var ex = firstErr?.Exception
@@ -297,19 +315,31 @@ public sealed class InMemoryUndoService : IUndoService
                     break;
                 }
 
-                // 取消 journal 中该 entry 的 Undo 标记 (重新 active)。
-                await _journal.MarkRedoneAsync(entry.EntryId, ct).ConfigureAwait(false);
+                // 再次回收会生成新的 ID。内存和持久化记录必须同时指向它。
+                var redone = entry;
+                if (entry.Operation == "delete" && forwardResult.JournalEntry is { } fresh &&
+                    fresh.Parameters.TryGetValue("trashId", out var trashId))
+                {
+                    redone = entry with
+                    {
+                        Destinations = fresh.Destinations,
+                        Undo = new UndoInfo("restore-from-trash", new Dictionary<string, string> { ["trashId"] = trashId })
+                    };
+                    await _journal.MarkRedoneAsync(redone, CancellationToken.None).ConfigureAwait(false);
+                }
+                else
+                    await _journal.MarkRedoneAsync(entry.EntryId, CancellationToken.None).ConfigureAwait(false);
 
                 lock (_lock)
                 {
                     _redoStack.Remove(entry);
-                    _undoStack.Add(entry);
+                    _undoStack.Add(redone);
                     if (_undoStack.Count > _capacity)
                     {
                         _undoStack.RemoveAt(0);
                     }
                 }
-                lastRedone = entry;
+                lastRedone = redone;
             }
             catch (OperationCanceledException)
             {
@@ -358,10 +388,13 @@ public sealed class InMemoryUndoService : IUndoService
                 if (undoParams.TryGetValue("path", out var pathStr))
                 {
                     var path = ItemPath.Parse(pathStr);
-                    // UseTrash=false (物理删除, 不需要再次进 trash)。
-                    // Recurse=true (若是目录, 递归删除)。
+                    if (path.Provider == "fs" && entry.Operation == "touch" &&
+                        (!File.Exists(path.InternalPath) || new FileInfo(path.InternalPath).Length != 0))
+                        return OperationResult.Failed("undo-touch", "The created file has changed.");
+                    // 仅允许移除空的新目录。新复制的本地内容进入回收区，保留后续编辑。
+                    var recoverable = undoParams.TryGetValue("recoverable", out var flag) && flag == bool.TrueString;
                     return await _engine.DeleteAsync(path,
-                        new DeleteOptions { UseTrash = false, Recurse = true },
+                        new DeleteOptions { UseTrash = recoverable, Recurse = entry.Operation is "copy" or "compress" or "extract" },
                         progress: null, ct).ConfigureAwait(false);
                 }
                 return OperationResult.Failed("undo-delete", "missing 'path' parameter in UndoInfo");
@@ -372,8 +405,10 @@ public sealed class InMemoryUndoService : IUndoService
                 {
                     var src = ItemPath.Parse(srcStr);   // 当前位置 (forward 的 destination)
                     var dst = ItemPath.Parse(dstStr);   // 原位置 (forward 的 source)
+                    if (dst.Provider == "fs" && Path.Exists(dst.InternalPath))
+                        return OperationResult.Failed("undo-move-back", "Destination already exists.");
                     return await _engine.MoveAsync(src, dst,
-                        new MoveOptions { Force = true },
+                        new MoveOptions { Force = false },
                         progress: null, ct).ConfigureAwait(false);
                 }
                 return OperationResult.Failed("undo-move-back", "missing 'src'/'dst' parameter in UndoInfo");
@@ -411,13 +446,24 @@ public sealed class InMemoryUndoService : IUndoService
     /// </summary>
     private async Task<OperationResult> ExecuteForwardOperationAsync(OperationJournalEntry entry, CancellationToken ct)
     {
+        var target = entry.Operation is "touch" or "mkdir"
+            ? entry.Sources.FirstOrDefault() : entry.Destinations.FirstOrDefault();
+        if (entry.Operation != "delete" && target.Provider == "fs" && Path.Exists(target.InternalPath))
+            return OperationResult.Failed("redo", "Destination already exists.");
         switch (entry.Operation)
         {
+            case "compress":
+            case "extract":
+                if (!entry.Parameters.TryGetValue("archiveBackup", out var id) || !Guid.TryParse(id, out var backup))
+                    return OperationResult.Failed("redo-archive", "Missing archive backup.");
+                await _trash.RestoreAsync(backup, ct).ConfigureAwait(false);
+                return OperationResult.Successful(1, 0);
+
             case "copy":
                 if (entry.Sources.Count > 0 && entry.Destinations.Count > 0)
                 {
                     return await _engine.CopyAsync(entry.Sources[0], entry.Destinations[0],
-                        new CopyOptions { Force = true, Recurse = true },
+                        new CopyOptions { Force = false, Recurse = true, RequireNew = true },
                         progress: null, ct).ConfigureAwait(false);
                 }
                 return OperationResult.Failed("redo-copy", "missing source/destination in journal entry");
@@ -426,7 +472,7 @@ public sealed class InMemoryUndoService : IUndoService
                 if (entry.Sources.Count > 0 && entry.Destinations.Count > 0)
                 {
                     return await _engine.MoveAsync(entry.Sources[0], entry.Destinations[0],
-                        new MoveOptions { Force = true },
+                        new MoveOptions { Force = false },
                         progress: null, ct).ConfigureAwait(false);
                 }
                 return OperationResult.Failed("redo-move", "missing source/destination in journal entry");
@@ -453,14 +499,14 @@ public sealed class InMemoryUndoService : IUndoService
             case "mkdir":
                 if (entry.Sources.Count > 0)
                 {
-                    return await _engine.CreateDirectoryAsync(entry.Sources[0], null, ct).ConfigureAwait(false);
+                    return await _engine.CreateDirectoryAsync(entry.Sources[0], new CreateDirectoryOptions { RequireNew = true }, ct).ConfigureAwait(false);
                 }
                 return OperationResult.Failed("redo-mkdir", "missing source in journal entry");
 
             case "touch":
                 if (entry.Sources.Count > 0)
                 {
-                    return await _engine.TouchAsync(entry.Sources[0], null, ct).ConfigureAwait(false);
+                    return await _engine.TouchAsync(entry.Sources[0], new TouchOptions { RequireNew = true }, ct).ConfigureAwait(false);
                 }
                 return OperationResult.Failed("redo-touch", "missing source in journal entry");
 

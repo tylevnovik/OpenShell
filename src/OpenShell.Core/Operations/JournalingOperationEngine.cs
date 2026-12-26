@@ -45,13 +45,15 @@ public sealed class JournalingOperationEngine : IOperationEngine
         IProgress<OperationProgress>? progress = null,
         CancellationToken cancellationToken = default)
     {
+        var existing = ExistsOnDisk(destination);
         var result = await _inner.CopyAsync(source, destination, options, progress, cancellationToken).ConfigureAwait(false);
 
         // Undo/Redo 期间执行的正向操作不应再次被 journal (ADR-0020 §7), 直接返回。
         if (IsSuppressed) return result;
 
-        if (result.IsSuccess)
+        if (result.Status == OperationStatus.Success)
         {
+            // 操作已经提交，迟到的取消请求不能阻止已完成的操作写入撤销日志。
             // Copy → Undo: delete destination (复制产生的副本)。Per ADR-0020 §3.
             var entry = new OperationJournalEntry
             {
@@ -60,12 +62,14 @@ public sealed class JournalingOperationEngine : IOperationEngine
                 Destinations = new[] { destination },
                 ReverseOperation = "delete",
                 Parameters = BuildParameters(options),
-                Undo = new UndoInfo("delete", new Dictionary<string, string>
+                // 合并到原有目录时不能把整个目录作为反向删除目标。
+                Undo = existing ? null : new UndoInfo("delete", new Dictionary<string, string>
                 {
                     ["path"] = destination.Display,
+                    ["recoverable"] = (destination.Provider == "fs").ToString(),
                 }),
             };
-            await _journal.AppendAsync(entry, cancellationToken).ConfigureAwait(false);
+            await _journal.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         return result;
@@ -84,7 +88,7 @@ public sealed class JournalingOperationEngine : IOperationEngine
         // Undo/Redo 期间执行的正向操作不应再次被 journal (ADR-0020 §7), 直接返回。
         if (IsSuppressed) return result;
 
-        if (result.IsSuccess)
+        if (result.Status == OperationStatus.Success)
         {
             // Move → Undo: move destination back to source (把文件移回原位置)。Per ADR-0020 §3.
             var entry = new OperationJournalEntry
@@ -100,7 +104,7 @@ public sealed class JournalingOperationEngine : IOperationEngine
                     ["dst"] = source.Display,        // 原位置 (forward move 的 source)
                 }),
             };
-            await _journal.AppendAsync(entry, cancellationToken).ConfigureAwait(false);
+            await _journal.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         return result;
@@ -119,7 +123,7 @@ public sealed class JournalingOperationEngine : IOperationEngine
         // Undo/Redo 期间执行的正向操作不应再次被 journal (ADR-0020 §7), 直接返回。
         if (IsSuppressed) return result;
 
-        if (result.IsSuccess)
+        if (result.Status == OperationStatus.Success)
         {
             UndoInfo? undo;
             if (options.UseTrash)
@@ -156,7 +160,7 @@ public sealed class JournalingOperationEngine : IOperationEngine
                 },
                 Undo = undo,
             };
-            await _journal.AppendAsync(entry, cancellationToken).ConfigureAwait(false);
+            await _journal.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         return result;
@@ -174,7 +178,7 @@ public sealed class JournalingOperationEngine : IOperationEngine
         // Undo/Redo 期间执行的正向操作不应再次被 journal (ADR-0020 §7), 直接返回。
         if (IsSuppressed) return result;
 
-        if (result.IsSuccess)
+        if (result.Status == OperationStatus.Success)
         {
             // Rename → Undo: rename newPath back to oldName。Per ADR-0020 §3.
             var parent = path.GetParent();
@@ -198,7 +202,7 @@ public sealed class JournalingOperationEngine : IOperationEngine
                     ["newName"] = oldName,          // 改回原名
                 }),
             };
-            await _journal.AppendAsync(entry, cancellationToken).ConfigureAwait(false);
+            await _journal.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         return result;
@@ -210,14 +214,15 @@ public sealed class JournalingOperationEngine : IOperationEngine
         TouchOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        var existing = ExistsOnDisk(path);
         var result = await _inner.TouchAsync(path, options, cancellationToken).ConfigureAwait(false);
 
         // Undo/Redo 期间执行的正向操作不应再次被 journal (ADR-0020 §7), 直接返回。
         if (IsSuppressed) return result;
 
-        if (result.IsSuccess)
+        if (result.Status == OperationStatus.Success)
         {
-            // Touch → Undo: delete touchedPath (仅当 touch 创建了新文件时才可逆, 这里统一记录, undo 时若不存在则忽略)。
+            // Touch → Undo: delete touchedPath (仅当 touch 创建了新文件时才可逆, 已有文件不能在撤销时删除)。
             // Per ADR-0020 §3: New-Item (文件) → Delete File.
             var entry = new OperationJournalEntry
             {
@@ -226,12 +231,12 @@ public sealed class JournalingOperationEngine : IOperationEngine
                 Destinations = Array.Empty<ItemPath>(),
                 ReverseOperation = "delete",
                 Parameters = BuildParameters(options),
-                Undo = new UndoInfo("delete", new Dictionary<string, string>
+                Undo = existing ? null : new UndoInfo("delete", new Dictionary<string, string>
                 {
                     ["path"] = path.Display,
                 }),
             };
-            await _journal.AppendAsync(entry, cancellationToken).ConfigureAwait(false);
+            await _journal.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         return result;
@@ -243,12 +248,13 @@ public sealed class JournalingOperationEngine : IOperationEngine
         CreateDirectoryOptions? options = null,
         CancellationToken cancellationToken = default)
     {
+        var existing = ExistsOnDisk(path);
         var result = await _inner.CreateDirectoryAsync(path, options, cancellationToken).ConfigureAwait(false);
 
         // Undo/Redo 期间执行的正向操作不应再次被 journal (ADR-0020 §7), 直接返回。
         if (IsSuppressed) return result;
 
-        if (result.IsSuccess)
+        if (result.Status == OperationStatus.Success)
         {
             // CreateDirectory → Undo: delete createdPath (删除新建的空目录; 非空报错)。Per ADR-0020 §3.
             var entry = new OperationJournalEntry
@@ -258,12 +264,12 @@ public sealed class JournalingOperationEngine : IOperationEngine
                 Destinations = Array.Empty<ItemPath>(),
                 ReverseOperation = "delete",
                 Parameters = BuildParameters(options),
-                Undo = new UndoInfo("delete", new Dictionary<string, string>
+                Undo = existing ? null : new UndoInfo("delete", new Dictionary<string, string>
                 {
                     ["path"] = path.Display,
                 }),
             };
-            await _journal.AppendAsync(entry, cancellationToken).ConfigureAwait(false);
+            await _journal.AppendAsync(entry, CancellationToken.None).ConfigureAwait(false);
         }
 
         return result;
@@ -304,6 +310,10 @@ public sealed class JournalingOperationEngine : IOperationEngine
     public ITaskHandle BeginCreateDirectory(
         ItemPath path, CreateDirectoryOptions? options = null, CancellationToken cancellationToken = default)
         => _inner.BeginCreateDirectory(path, options, cancellationToken);
+
+    // 本地 touch 和 mkdir 允许命中已有条目，这类操作不能通过删除撤销。
+    private static bool ExistsOnDisk(ItemPath path) =>
+        path.Provider == "fs" && Path.Exists(path.InternalPath);
 
     private static Dictionary<string, string> BuildParameters(CopyOptions? options)
     {

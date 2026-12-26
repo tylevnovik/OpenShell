@@ -23,10 +23,22 @@ public interface IOperationJournal
     /// <param name="cancellationToken">取消令牌。</param>
     ValueTask MarkUndoneAsync(Guid entryId, CancellationToken cancellationToken = default);
 
+    /// <summary>按回收编号而非原路径注销删除记录，供选择性还原使用。</summary>
+    async ValueTask MarkRestoredAsync(Guid trashId, CancellationToken ct = default)
+    {
+        foreach (var entry in await ReadRecentAsync(int.MaxValue, ct).ConfigureAwait(false))
+            if (!entry.IsUndone && entry.Restores(trashId))
+                await MarkUndoneAsync(entry.EntryId, ct).ConfigureAwait(false);
+    }
+
     /// <summary>取消 Undo 标记 (Redo 时调用, 把 entry 重新标记为 active)。</summary>
     /// <param name="entryId">日志条目 Id。</param>
     /// <param name="cancellationToken">取消令牌。</param>
     ValueTask MarkRedoneAsync(Guid entryId, CancellationToken cancellationToken = default);
+
+    /// <summary>重做会产生新的回收记录，替换反向操作的标识及目标。</summary>
+    ValueTask MarkRedoneAsync(OperationJournalEntry entry, CancellationToken cancellationToken = default)
+        => MarkRedoneAsync(entry.EntryId, cancellationToken);
 
     /// <summary>清除已 Undo / 过期的记录。Per ADR-0020 §8 (新操作后清空 Redo 栈) + §5 (容量限制)。</summary>
     /// <param name="olderThan">清理超过此时间的记录。</param>

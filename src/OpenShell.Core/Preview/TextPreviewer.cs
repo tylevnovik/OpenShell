@@ -1,4 +1,3 @@
-using System.Text;
 using OpenShell.Items;
 using OpenShell.Paths;
 
@@ -6,15 +5,13 @@ namespace OpenShell.Preview;
 
 /// <summary>
 /// 文本预览器。Per ADR-0030 §2.
-/// 流式读取前 1000 行; 文件 &gt; 1MB 标记 Truncated; 前 8KB 含 \0 判定为二进制;
+/// 限制流读取量和预览行数。先识别 BOM，再检测二进制内容。
 /// 按扩展名检测语言; 编码检测简化为 UTF-8 (BOM 由 StreamReader 自动识别)。
 /// 构造函数接受内容流打开委托, 避免直接依赖 <see cref="OpenShell.Providers.IContentProvider"/>。
 /// </summary>
 public sealed class TextPreviewer : IPreviewer
 {
     private const int MaxPreviewLines = 1000;
-    private const long MaxFileSize = 1 * 1024 * 1024; // 1MB
-    private const int BinaryCheckBytes = 8 * 1024;     // 8KB
 
     // 支持的文本扩展名 (per ADR-0030 §2 + 常见代码扩展名)。
     private static readonly HashSet<string> SupportedExtensions = new(StringComparer.OrdinalIgnoreCase)
@@ -85,64 +82,12 @@ public sealed class TextPreviewer : IPreviewer
     {
         if (!CanPreview(item)) return null;
 
-        Stream stream = await _openRead(item.Path, ct).ConfigureAwait(false);
-        try
-        {
-            // 二进制检测: 读前 8KB, 若含 \0 判定为二进制。
-            var probe = new byte[BinaryCheckBytes];
-            int probeRead = 0;
-            while (probeRead < BinaryCheckBytes)
-            {
-                var n = await stream.ReadAsync(probe.AsMemory(probeRead, BinaryCheckBytes - probeRead), ct).ConfigureAwait(false);
-                if (n == 0) break;
-                probeRead += n;
-            }
-
-            for (int i = 0; i < probeRead; i++)
-            {
-                if (probe[i] == 0)
-                    return new PreviewViewModel.NotSupported("Binary file");
-            }
-
-            // 构造后续读取流: seekable 直接 reset, 否则用 ConcatStream 拼接预读字节。
-            Stream readStream;
-            if (stream.CanSeek)
-            {
-                stream.Position = 0;
-                readStream = stream;
-            }
-            else
-            {
-                var prefix = new MemoryStream(probe, 0, probeRead, writable: false);
-                readStream = new ConcatStream(prefix, stream);
-            }
-
-            // 大文件标记截断 (per ADR-0030 §2: 文件 > 1MB 不全加载)。
-            var truncated = item.Size is { } size && size > MaxFileSize;
-
-            using var reader = new StreamReader(readStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true);
-            var sb = new StringBuilder();
-            var previewLines = 0;
-            var totalLines = 0;
-            string? line;
-            while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
-            {
-                totalLines++;
-                if (previewLines < MaxPreviewLines)
-                {
-                    if (previewLines > 0) sb.Append('\n');
-                    sb.Append(line);
-                    previewLines++;
-                }
-            }
-
-            var language = GetLanguage(item.Path);
-            return new PreviewViewModel.Text(sb.ToString(), language, totalLines, truncated);
-        }
-        finally
-        {
-            await stream.DisposeAsync().ConfigureAwait(false);
-        }
+        ct.ThrowIfCancellationRequested();
+        await using var stream = await _openRead(item.Path, ct).ConfigureAwait(false);
+        var result = await PreviewTextReader.ReadAsync(stream, options, item.Size, MaxPreviewLines,
+            null, ct).ConfigureAwait(false);
+        if (result is null) return new PreviewViewModel.NotSupported("Binary file");
+        return new PreviewViewModel.Text(result.Content, GetLanguage(item.Path), result.Lines, result.Truncated);
     }
 
     private static string GetExtension(ItemPath path)

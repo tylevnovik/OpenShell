@@ -151,8 +151,9 @@ public sealed class ProviderInstaller : IProviderInstaller
             };
         }
 
-        // 5) 下载 .osp 到缓存目录。
-        var cachePath = Path.Combine(OpenShellPaths.ProviderCacheDir, $"{name}-{resolvedVersion}.osp");
+        // 5) 每次下载使用独立文件。并发窗口可同时读取同名同版本的包。
+        using var download = new PackageDownload(_logger);
+        var cachePath = download.FileName;
         await _client.DownloadPackageAsync(matchedSource, name, resolvedVersion, cachePath, cancellationToken).ConfigureAwait(false);
 
         // 6) 验签。
@@ -252,6 +253,7 @@ public sealed class ProviderInstaller : IProviderInstaller
         var currentPath = await InstallVersionTransactionalAsync(
             name, resolvedVersion, pkg, existing, cancellationToken).ConfigureAwait(false);
 
+        download.VerifiedHash = payloadHash;
         _logger?.LogInformation("Installed provider '{Name}' v{Version} to {Path}.", name, resolvedVersion, installDir);
 
         return new InstallResult
@@ -265,6 +267,32 @@ public sealed class ProviderInstaller : IProviderInstaller
             Dependencies = deps,
             Summary = $"Installed '{name}' v{resolvedVersion} from '{matchedSource.Name}'.",
         };
+    }
+
+    // 声明早于 OspPackage，回收时包的读句柄已经关闭。只缓存完成激活的包。
+    private sealed class PackageDownload(ILogger? logger) : IDisposable
+    {
+        public string FileName { get; } = Path.Combine(OpenShellPaths.ProviderCacheDir, $".{Guid.NewGuid():N}.osp");
+        public byte[]? VerifiedHash { get; set; }
+
+        public void Dispose()
+        {
+            if (VerifiedHash is not null)
+            {
+                var target = Path.Combine(OpenShellPaths.ProviderCacheDir, Convert.ToHexString(VerifiedHash) + ".osp");
+                try { File.Move(FileName, target, overwrite: false); return; }
+                catch (IOException) when (File.Exists(target)) { /* 另一事务已缓存 */ }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    logger?.LogDebug(ex, "Cannot cache downloaded package.");
+                }
+            }
+            try { File.Delete(FileName); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                logger?.LogDebug(ex, "Cannot remove temporary download {Path}.", FileName);
+            }
+        }
     }
 
     private async Task<string> InstallVersionTransactionalAsync(

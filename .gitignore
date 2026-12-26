@@ -1,6 +1,7 @@
 # .NET build and test output
 /artifacts/
 /publish/
+/target/
 **/bin/
 **/obj/
 **/TestResults/

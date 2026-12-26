@@ -1,6 +1,7 @@
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
+using Avalonia.Headless.XUnit;
 using Avalonia.ReactiveUI;
 using Avalonia.Themes.Fluent;
 using Avalonia.Threading;
@@ -16,7 +17,8 @@ using OpenShell.Providers;
 using OpenShell.Providers.FileSystem;
 using Xunit;
 
-// IH-011: 本程序集内每个测试自建并销毁 headless+Skia 会话, 必须串行执行。
+// IH-011: 在独立的测试进程中复用同一套 headless + Skia 调度器，避免重复启动与释放的竞态。
+[assembly: AvaloniaTestApplication(typeof(OpenShell.Gui.ScreenshotTests.SkiaScreenshotApp))]
 [assembly: CollectionBehavior(DisableTestParallelization = true)]
 
 namespace OpenShell.Gui.ScreenshotTests;
@@ -24,7 +26,7 @@ namespace OpenShell.Gui.ScreenshotTests;
 /// <summary>
 /// IH-011: 桌面视觉验收门禁。
 /// 以 Avalonia headless + 真实 Skia 渲染真实 <see cref="MainWindow"/>
-/// 于 1200x800 与 800x500 两种验收尺寸, 输出 PNG 到 <c>docs/screenshots/</c> 作为人工复核素材,
+/// 于 1200x800 与 800x500 两种验收尺寸, 输出 PNG 到 <c>artifacts/screenshots/compat/</c> 作为人工复核素材,
 /// 同时断言渲染流程无异常、产物非空——每次 CI 都会复跑该门禁。
 /// 说明: headless+Skia 是像素级真实布局/绘制, 但不含真实桌面合成器/字体回退环境,
 /// 且测试环境未注入 i18n (界面标签显示键名); 三平台真实桌面人工复验仍为待办。
@@ -39,48 +41,55 @@ public class MainWindowScreenshotTests
         { 800, 500 },
     };
 
-    [Theory]
+    [AvaloniaTheory]
     [MemberData(nameof(AcceptanceSizes))]
-    public void MainWindow_Renders_At_Acceptance_Size(int width, int height)
+    public async Task MainWindow_Renders_At_Acceptance_Size(int width, int height)
     {
-        using var session = HeadlessUnitTestSession.StartNew(typeof(SkiaScreenshotApp));
-        session.Dispatch(
-            () => RenderAndCaptureAsync(width, height).GetAwaiter().GetResult(),
-            CancellationToken.None);
-    }
-
-    private static async Task RenderAndCaptureAsync(int width, int height)
-    {
-        var vm = CreateMainViewModel();
-        await vm.InitializeTabsAsync();
-
-        var window = new MainWindow { DataContext = vm, Width = width, Height = height };
-        window.Show();
-        Dispatcher.UIThread.RunJobs();
-
-        // 强制目标尺寸布局并泵送渲染帧, 确保合成器出帧。
-        window.Measure(new Size(width, height));
-        window.Arrange(new Rect(0, 0, width, height));
-        Dispatcher.UIThread.RunJobs();
-        AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
-
-        using var captured = window.GetLastRenderedFrame();
-        captured.Should().NotBeNull("headless + Skia 渲染必须产出帧");
-
-        var outDir = Path.Combine(FindRepoRoot(), "docs", "screenshots");
+        var outDir = Path.Combine(FindRepoRoot(), "artifacts", "screenshots", "compat");
         Directory.CreateDirectory(outDir);
         var outPath = Path.Combine(outDir, $"desktop-{width}x{height}.png");
-        captured!.Save(outPath);
-
+        await CaptureAsync(width, height, outPath);
         new FileInfo(outPath).Length.Should().BeGreaterThan(1024,
             $"{width}x{height} 渲染产物必须是有效位图, 而不是空白/损坏文件");
+    }
 
-        window.Close();
-        Dispatcher.UIThread.RunJobs();
+    internal static async Task CaptureAsync(int width, int height, string outPath)
+    {
+        // 单独的演示目录确保渲染结果不包含当前用户临时文件列表。
+        var sample = Directory.CreateTempSubdirectory("openshell-shot-");
+        try
+        {
+            Dispatcher.UIThread.VerifyAccess();
+            var vm = CreateMainViewModel(sample.FullName);
+            await vm.InitializeTabsAsync();
+            var window = new MainWindow { DataContext = vm, Width = width, Height = height };
+            try
+            {
+                window.Show();
+                Dispatcher.UIThread.RunJobs();
+                window.Measure(new Size(width, height));
+                window.Arrange(new Rect(0, 0, width, height));
+                Dispatcher.UIThread.RunJobs();
+                AvaloniaHeadlessPlatform.ForceRenderTimerTick(2);
+                using var captured = window.GetLastRenderedFrame();
+                captured.Should().NotBeNull("headless + Skia 渲染必须产出帧");
+                captured!.PixelSize.Should().Be(new PixelSize(width, height));
+                captured.Save(outPath);
+            }
+            finally
+            {
+                window.Close();
+                Dispatcher.UIThread.RunJobs();
+            }
+        }
+        finally
+        {
+            sample.Delete();
+        }
     }
 
     /// <summary>构造带真实 Core 服务的工作区 ViewModel (与 Gui.Host.Tests 的 TestAppBuilder 同型)。</summary>
-    private static MainViewModel CreateMainViewModel()
+    private static MainViewModel CreateMainViewModel(string sample)
     {
         var providers = new ProviderRegistry();
         providers.Register(new FileSystemProvider());
@@ -94,7 +103,7 @@ public class MainWindowScreenshotTests
             operations,
             new StubDialogService(),
             new InMemoryTaskCenter(),
-            new ItemPath { Provider = "fs", InternalPath = Path.GetTempPath().Replace('\\', '/') },
+            new ItemPath { Provider = "fs", InternalPath = sample.Replace('\\', '/') },
             new OpenShell.Errors.InMemoryErrorStream(),
             (_, _) => Task.CompletedTask,
             () => CancellationToken.None,

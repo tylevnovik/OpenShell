@@ -47,16 +47,7 @@ public sealed class FileOperationJournal : IOperationJournal, IAsyncDisposable
         await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            lock (_lock)
-            {
-                _entries.Add(entry);
-                // FIFO 裁剪: 超出容量时丢弃最旧条目。Per ADR-0020 §5.
-                while (_entries.Count > MaxEntries)
-                {
-                    _entries.RemoveAt(0);
-                }
-            }
-
+            await using var lease = await AcquireFileAsync(cancellationToken).ConfigureAwait(false);
             // 追加到文件 (append-only, 独占写锁)。
             var dir = Path.GetDirectoryName(_path);
             if (!string.IsNullOrEmpty(dir))
@@ -71,6 +62,11 @@ public sealed class FileOperationJournal : IOperationJournal, IAsyncDisposable
             var line = JsonSerializer.Serialize(entry, _jsonOptions);
             await writer.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
             await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
+            lock (_lock)
+            {
+                _entries.Add(entry);
+                if (_entries.Count > MaxEntries) _entries.RemoveAt(0);
+            }
         }
         finally
         {
@@ -98,67 +94,75 @@ public sealed class FileOperationJournal : IOperationJournal, IAsyncDisposable
     }
 
     /// <inheritdoc />
-    public async ValueTask MarkUndoneAsync(Guid entryId, CancellationToken cancellationToken = default)
+    public ValueTask MarkUndoneAsync(Guid entryId, CancellationToken cancellationToken = default)
+        => ChangeAsync(list => Mark(list, entryId, true), cancellationToken);
+
+    // 在最新磁盘快照中匹配，包括其他窗口移入回收区的文件。
+    public ValueTask MarkRestoredAsync(Guid trashId, CancellationToken ct = default)
+        => ChangeAsync(list =>
+        {
+            for (var i = 0; i < list.Count; i++)
+                if (list[i].Restores(trashId)) list[i] = list[i] with { IsUndone = true };
+        }, ct);
+
+    public ValueTask MarkRedoneAsync(Guid entryId, CancellationToken cancellationToken = default)
+        => ChangeAsync(list => Mark(list, entryId, false), cancellationToken);
+
+    public ValueTask MarkRedoneAsync(OperationJournalEntry entry, CancellationToken cancellationToken = default)
+        => ChangeAsync(list => Mark(list, entry.EntryId, false, entry), cancellationToken);
+
+    private static void Mark(List<OperationJournalEntry> list, Guid id, bool undone, OperationJournalEntry? value = null)
     {
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
+        var index = list.FindIndex(entry => entry.EntryId == id);
+        if (index >= 0) list[index] = (value ?? list[index]) with { IsUndone = undone };
+    }
+
+    public ValueTask PurgeAsync(TimeSpan olderThan, CancellationToken cancellationToken = default)
+    {
+        var cutoff = DateTimeOffset.UtcNow - olderThan;
+        return ChangeAsync(list => list.RemoveAll(e => e.Timestamp < cutoff || e.IsUndone), cancellationToken);
+    }
+
+    // 追加和替换都持有同一把跨进程锁。锁文件与日志分离，重命名不会使锁失效。
+    private async Task<FileStream> AcquireFileAsync(CancellationToken ct)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_path))!);
+        for (var i = 0; ; i++)
         {
-            lock (_lock)
-            {
-                var idx = _entries.FindIndex(e => e.EntryId == entryId);
-                if (idx < 0) return;
-                _entries[idx] = _entries[idx] with { IsUndone = true };
-            }
-            await RewriteFileAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
+            ct.ThrowIfCancellationRequested();
+            try { return new FileStream(_path + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+            catch (IOException) when (i < 200) { await Task.Delay(15, ct).ConfigureAwait(false); }
         }
     }
 
-    /// <inheritdoc />
-    public async ValueTask MarkRedoneAsync(Guid entryId, CancellationToken cancellationToken = default)
+    private async ValueTask ChangeAsync(Action<List<OperationJournalEntry>> change, CancellationToken ct)
     {
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        await _writeLock.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            lock (_lock)
+            await using var lease = await AcquireFileAsync(ct).ConfigureAwait(false);
+            // 重新读取，避免较早打开的窗口抹掉之后追加的其他进程记录。
+            var snapshot = LoadRecent(MaxEntries, strict: true);
+            change(snapshot);
+            var temp = _path + $".{Guid.NewGuid():N}.tmp";
+            try
             {
-                var idx = _entries.FindIndex(e => e.EntryId == entryId);
-                if (idx < 0) return;
-                _entries[idx] = _entries[idx] with { IsUndone = false };
+                await using (var writer = new StreamWriter(temp, append: false))
+                {
+                    foreach (var entry in snapshot)
+                        await writer.WriteLineAsync(JsonSerializer.Serialize(entry, _jsonOptions).AsMemory(), ct).ConfigureAwait(false);
+                }
+                ct.ThrowIfCancellationRequested();
+                File.Move(temp, _path, overwrite: true);
+                lock (_lock) _entries = snapshot;
             }
-            await RewriteFileAsync(cancellationToken).ConfigureAwait(false);
+            finally { File.Delete(temp); }
         }
-        finally
-        {
-            _writeLock.Release();
-        }
-    }
-
-    /// <inheritdoc />
-    public async ValueTask PurgeAsync(TimeSpan olderThan, CancellationToken cancellationToken = default)
-    {
-        await _writeLock.WaitAsync(cancellationToken).ConfigureAwait(false);
-        try
-        {
-            var cutoff = DateTimeOffset.UtcNow - olderThan;
-            lock (_lock)
-            {
-                // 清理过期记录 + 已 Undo 记录 (ADR-0020 §5 + §8)。
-                _entries.RemoveAll(e => e.Timestamp < cutoff || e.IsUndone);
-            }
-            await RewriteFileAsync(cancellationToken).ConfigureAwait(false);
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
+        finally { _writeLock.Release(); }
     }
 
     /// <summary>从 <c>journal.jsonl</c> 加载最近 <paramref name="count"/> 条记录到内存。损坏的行跳过。</summary>
-    private List<OperationJournalEntry> LoadRecent(int count)
+    private List<OperationJournalEntry> LoadRecent(int count, bool strict = false)
     {
         var entries = new List<OperationJournalEntry>();
         if (!File.Exists(_path))
@@ -189,11 +193,11 @@ public sealed class FileOperationJournal : IOperationJournal, IAsyncDisposable
                 }
             }
         }
-        catch (IOException)
+        catch (IOException) when (!strict)
         {
             // 文件读取失败: 返回空列表, 不阻断启动。
         }
-        catch (UnauthorizedAccessException)
+        catch (UnauthorizedAccessException) when (!strict)
         {
             // 权限不足: 返回空列表。
         }
@@ -201,47 +205,10 @@ public sealed class FileOperationJournal : IOperationJournal, IAsyncDisposable
         return entries;
     }
 
-    /// <summary>把内存中的全部记录重写到 journal.jsonl (整体重写, 用于 MarkUndone/Purge 后状态同步)。</summary>
-    private async Task RewriteFileAsync(CancellationToken cancellationToken)
-    {
-        List<OperationJournalEntry> snapshot;
-        lock (_lock)
-        {
-            snapshot = _entries.ToList();
-        }
-
-        var dir = Path.GetDirectoryName(_path);
-        if (!string.IsNullOrEmpty(dir))
-        {
-            Directory.CreateDirectory(dir);
-        }
-
-        // 整体重写 (FileShare.None 独占写锁, 保证并发安全)。
-        await using var fs = new FileStream(_path, FileMode.Create, FileAccess.Write, FileShare.None,
-            bufferSize: 8192, useAsync: true);
-        await using var writer = new StreamWriter(fs);
-        foreach (var entry in snapshot)
-        {
-            var line = JsonSerializer.Serialize(entry, _jsonOptions);
-            await writer.WriteLineAsync(line.AsMemory(), cancellationToken).ConfigureAwait(false);
-        }
-        await writer.FlushAsync(cancellationToken).ConfigureAwait(false);
-    }
-
-    /// <inheritdoc />
     public async ValueTask DisposeAsync()
     {
+        // 变更已在各自操作中持久化。关闭时不能用旧窗口快照重写日志。
         await _writeLock.WaitAsync().ConfigureAwait(false);
-        try
-        {
-            // 关闭时强制重写一次, 保证 MarkUndone 的状态持久化。
-            try { await RewriteFileAsync(CancellationToken.None).ConfigureAwait(false); }
-            catch { /* 关闭时写入失败忽略, 不抛异常 */ }
-        }
-        finally
-        {
-            _writeLock.Release();
-        }
         _writeLock.Dispose();
     }
 }

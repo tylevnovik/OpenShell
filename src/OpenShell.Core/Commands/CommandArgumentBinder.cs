@@ -15,9 +15,22 @@ public static class CommandArgumentBinder
         IReadOnlyList<string> tokens,
         Func<Type, string, object?> convertValue)
     {
+        ArgumentNullException.ThrowIfNull(tokens);
+        return BindWords(descriptor, tokens.Select(t => new CommandWord(t)).ToArray(), convertValue);
+    }
+
+    /// <summary>保留命令行字面量边界，不会把带引号的逗号、短横线重新解释为语法。</summary>
+    public static object BindWords(
+        CommandDescriptor descriptor,
+        IReadOnlyList<CommandWord> tokens,
+        Func<Type, string, object?> convertValue)
+    {
         ArgumentNullException.ThrowIfNull(descriptor);
         ArgumentNullException.ThrowIfNull(tokens);
         ArgumentNullException.ThrowIfNull(convertValue);
+
+        object? ConvertWord(Type type, CommandWord word) =>
+            type == typeof(string[]) && word.Elements is not null ? word.Elements : convertValue(type, word.Value);
 
         var byName = new Dictionary<string, ParameterDescriptor>(StringComparer.OrdinalIgnoreCase);
         foreach (var parameter in descriptor.Parameters)
@@ -27,26 +40,26 @@ public static class CommandArgumentBinder
                 AddName(byName, alias, parameter);
         }
 
-        var positional = new List<string>();
-        var named = new Dictionary<string, (ParameterDescriptor Parameter, string? Value)>(StringComparer.OrdinalIgnoreCase);
+        var positional = new List<CommandWord>();
+        var named = new Dictionary<string, CommandWord>(StringComparer.OrdinalIgnoreCase);
 
         for (var i = 0; i < tokens.Count; i++)
         {
             var token = tokens[i];
-            if (!IsNamedToken(token))
+            if (token.Literal || !IsNamedToken(token.Value))
             {
                 positional.Add(token);
                 continue;
             }
 
-            var keyAndValue = token[1..];
+            var keyAndValue = token.Value[1..];
             var separator = keyAndValue.IndexOf(':');
             string key;
-            string? inlineValue;
+            CommandWord? inlineValue;
             if (separator >= 0)
             {
                 key = keyAndValue[..separator];
-                inlineValue = keyAndValue[(separator + 1)..];
+                inlineValue = token.AfterPrefix(separator + 2);
             }
             else
             {
@@ -63,15 +76,15 @@ public static class CommandArgumentBinder
                 throw new CommandArgumentException(
                     $"Parameter '-{canonicalName}' was specified more than once for command '{descriptor.FullName}'.");
 
-            string? value;
+            CommandWord value;
             if (parameter.Type == typeof(bool) && inlineValue is null)
             {
                 // 开关参数不消费下一个 token；显式 false 使用 -Name:$false 或 -Name:false。
-                value = "true";
+                value = new("true");
             }
             else if (inlineValue is not null)
             {
-                value = inlineValue;
+                value = inlineValue.Value;
             }
             else if (i + 1 >= tokens.Count)
             {
@@ -84,7 +97,7 @@ public static class CommandArgumentBinder
                 value = tokens[++i];
             }
 
-            named.Add(canonicalName, (parameter, value));
+            named.Add(canonicalName, value);
         }
 
         var constructor = descriptor.ArgsType.GetConstructors().FirstOrDefault()
@@ -125,7 +138,7 @@ public static class CommandArgumentBinder
 
                     try
                     {
-                        var converted = convertValue(constructorParameter.ParameterType, positional[positionalIndex]);
+                        var converted = ConvertWord(constructorParameter.ParameterType, positional[positionalIndex]);
                         if (converted is null && constructorParameter.ParameterType != typeof(object))
                             continue;
 
@@ -145,7 +158,7 @@ public static class CommandArgumentBinder
             {
                 try
                 {
-                    var converted = convertValue(constructorParameter.ParameterType, namedValue.Value ?? string.Empty);
+                    var converted = ConvertWord(constructorParameter.ParameterType, namedValue);
                     if (converted is null && constructorParameter.ParameterType != typeof(object))
                         throw new InvalidOperationException("conversion returned null");
 
@@ -172,7 +185,7 @@ public static class CommandArgumentBinder
         {
             var unexpected = positional
                 .Where((_, index) => !consumedPositional.Contains(index))
-                .FirstOrDefault() ?? string.Empty;
+                .FirstOrDefault().Value ?? string.Empty;
             throw new CommandArgumentException(
                 $"Unexpected positional argument '{unexpected}' for command '{descriptor.FullName}'.");
         }

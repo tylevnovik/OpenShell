@@ -1,4 +1,4 @@
-using System.IO.Compression;
+using OpenShell.Operations;
 using System.Runtime.CompilerServices;
 using OpenShell.Errors;
 using OpenShell.Items;
@@ -45,71 +45,17 @@ public sealed class ExpandArchiveCommand : ICommand<ExpandArchiveCommand.Args>
             yield break;
         }
 
-        var destPath = string.IsNullOrEmpty(args.DestinationPath)
-            ? Directory.GetCurrentDirectory()
-            : ResolveFsPath(args.DestinationPath, ctx);
+        var destPath = ResolveFsPath(string.IsNullOrEmpty(args.DestinationPath) ? "." : args.DestinationPath, ctx);
 
         if (!ctx.ShouldProcess($"{zipPath} -> {destPath}", "Expand-Archive", ConfirmImpact.Medium))
             yield break;
 
-        Directory.CreateDirectory(destPath);
-        var destFull = System.IO.Path.GetFullPath(destPath);
-
         try
         {
-            using var fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read,
-                FileShare.Read, bufferSize: 81920, useAsync: true);
-            using var zip = new ZipArchive(fs, ZipArchiveMode.Read, leaveOpen: false);
-
-            foreach (var entry in zip.Entries)
-            {
-                ct.ThrowIfCancellationRequested();
-
-                // 防 zip-slip: entry 全路径必须在目标目录内.
-                var entryFull = System.IO.Path.GetFullPath(System.IO.Path.Combine(destFull, entry.FullName));
-
-                if (!entryFull.StartsWith(destFull, StringComparison.OrdinalIgnoreCase))
-                {
-                    ctx.Errors?.Write(new ErrorRecord
-                    {
-                        Category = ErrorCategory.PermissionDenied,
-                        Message = $"Entry '{entry.FullName}' escapes destination directory (zip-slip blocked).",
-                        Operation = "expand-archive",
-                        Phase = ErrorPhase.Operation,
-                    });
-                    continue;
-                }
-
-                // 目录 entry (以 / 结尾或无内容).
-                if (entry.FullName.EndsWith('/') || entry.Length == 0 && string.IsNullOrEmpty(entry.Name))
-                {
-                    Directory.CreateDirectory(entryFull);
-                    continue;
-                }
-
-                // 文件 entry.
-                var dir = System.IO.Path.GetDirectoryName(entryFull);
-                if (!string.IsNullOrEmpty(dir))
-                    Directory.CreateDirectory(dir);
-
-                if (File.Exists(entryFull) && !args.Force)
-                {
-                    ctx.Errors?.Write(new ErrorRecord
-                    {
-                        Category = ErrorCategory.ItemAlreadyExists,
-                        Message = $"File already exists: {entryFull} (use -Force to overwrite).",
-                        Operation = "expand-archive",
-                        Phase = ErrorPhase.Operation,
-                    });
-                    continue;
-                }
-
-                await using var entryStream = entry.Open();
-                await using var outStream = new FileStream(entryFull, FileMode.Create, FileAccess.Write,
-                    FileShare.None, bufferSize: 81920, useAsync: true);
-                await entryStream.CopyToAsync(outStream, ct).ConfigureAwait(false);
-            }
+            await new LocalArchive().ExtractAsync(zipPath, destPath, overwrite: args.Force, requireNew: false, ct: ct)
+                .ConfigureAwait(false);
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             ctx.Errors?.Write(new ErrorRecord

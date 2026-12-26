@@ -51,8 +51,8 @@ public sealed class GuiCliOptimizationGuiComplianceTests
     [Fact]
     public void App_LoadsSemanticDesignResources()
     {
-        var appXaml = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Host", "App.axaml"));
-        var colors = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Host", "Styles", "Colors.axaml"));
+        var appXaml = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Compat", "App.axaml"));
+        var colors = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Compat", "Styles", "Colors.axaml"));
 
         appXaml.Should().Contain("Styles/Colors.axaml")
             .And.Contain("Styles/Controls.axaml")
@@ -134,7 +134,7 @@ public sealed class GuiCliOptimizationGuiComplianceTests
             viewModel.Tabs.Should().ContainSingle(tab => tab.IsActive);
 
             var mainWindowXaml = File.ReadAllText(
-                RepoFile("src", "OpenShell.Gui.Host", "Views", "MainWindow.axaml"));
+                RepoFile("src", "OpenShell.Gui.Compat", "Views", "MainWindow.axaml"));
             mainWindowXaml.Should().Contain("Classes.ActiveTab=\"{Binding IsActive}\"");
         }
         finally
@@ -187,10 +187,10 @@ public sealed class GuiCliOptimizationGuiComplianceTests
             var status = TestAppBuilder.FindDescendants<StatusBar>(window).Single();
             status.FindControl<TextBlock>("SelectedSizeText").Should().NotBeNull();
 
-            var statusXaml = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Host", "Views", "StatusBar.axaml"));
+            var statusXaml = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Compat", "Views", "StatusBar.axaml"));
             statusXaml.Should().Contain("Classes=\"StatusBar\"").And.NotContain("Background=\"LightGray\"");
 
-            var detailsXaml = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Host", "Views", "DetailsPane.axaml"));
+            var detailsXaml = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Compat", "Views", "DetailsPane.axaml"));
             detailsXaml.Should().NotContain("名称:").And.NotContain("路径:").And.NotContain("大小:");
         }
         finally
@@ -232,7 +232,7 @@ public sealed class GuiCliOptimizationGuiComplianceTests
         viewModel.Tabs[0].Owner.Should().BeSameAs(viewModel);
 
         var fileListXaml = File.ReadAllText(
-            RepoFile("src", "OpenShell.Gui.Host", "Views", "FileListView.axaml"));
+            RepoFile("src", "OpenShell.Gui.Compat", "Views", "FileListView.axaml"));
         fileListXaml.Should().Contain("Owner.OpenCommand")
             .And.Contain("Owner.CopyCommand")
             .And.Contain("Owner.DeleteCommand")
@@ -298,8 +298,8 @@ public sealed class GuiCliOptimizationGuiComplianceTests
     [AvaloniaFact]
     public void InteractiveControls_HaveAccessibleNamesAndFocusStyles()
     {
-        var controls = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Host", "Styles", "Controls.axaml"));
-        var toolbar = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Host", "Views", "ToolBar.axaml"));
+        var controls = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Compat", "Styles", "Controls.axaml"));
+        var toolbar = File.ReadAllText(RepoFile("src", "OpenShell.Gui.Compat", "Views", "ToolBar.axaml"));
 
         controls.Should().Contain(":focus-visible").And.Contain("ShellFocusBrush");
         toolbar.Should().Contain("AutomationProperties.Name");

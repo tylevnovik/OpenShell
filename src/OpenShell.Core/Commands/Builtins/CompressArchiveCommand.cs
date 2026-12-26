@@ -2,7 +2,7 @@ using System.IO.Compression;
 using System.Runtime.CompilerServices;
 using OpenShell.Errors;
 using OpenShell.Items;
-using OpenShell.Paths;
+using OpenShell.Operations;
 
 namespace OpenShell.Commands.Builtins;
 
@@ -52,50 +52,18 @@ public sealed class CompressArchiveCommand : ICommand<CompressArchiveCommand.Arg
         if (!ctx.ShouldProcess(destPath, "Compress-Archive", ConfirmImpact.Medium))
             yield break;
 
-        var level = ParseCompressionLevel(args.CompressionLevel);
-        var mode = args.Update && File.Exists(destPath) ? ZipArchiveMode.Update : ZipArchiveMode.Create;
-
-        // 确保目标目录存在.
-        var destDir = System.IO.Path.GetDirectoryName(destPath);
-        if (!string.IsNullOrEmpty(destDir))
-            Directory.CreateDirectory(destDir);
-
         try
         {
-            using var fs = new FileStream(destPath, mode == ZipArchiveMode.Update ? FileMode.Open : FileMode.Create,
-                FileAccess.ReadWrite, FileShare.None, bufferSize: 81920, useAsync: true);
-            using var zip = new ZipArchive(fs, mode, leaveOpen: false);
-
-            foreach (var inputPath in args.Path)
-            {
-                ct.ThrowIfCancellationRequested();
-                var resolvedInput = ResolveFsPath(inputPath, ctx);
-
-                if (Directory.Exists(resolvedInput))
-                {
-                    await CompressDirectoryAsync(zip, resolvedInput, level, ct).ConfigureAwait(false);
-                }
-                else if (File.Exists(resolvedInput))
-                {
-                    await CompressFileAsync(zip, resolvedInput, level, ct).ConfigureAwait(false);
-                }
-                else
-                {
-                    ctx.Errors?.Write(new ErrorRecord
-                    {
-                        Category = ErrorCategory.ItemNotFound,
-                        Message = $"Path not found: {resolvedInput}",
-                        Operation = "compress-archive",
-                        Phase = ErrorPhase.Operation,
-                    });
-                }
-            }
+            var sources = args.Path.Select(p => ResolveFsPath(p, ctx)).ToArray();
+            await new LocalArchive().CompressAsync(sources, destPath, ParseCompressionLevel(args.CompressionLevel),
+                update: args.Update, requireNew: false, ct: ct).ConfigureAwait(false);
         }
+        catch (OperationCanceledException) { throw; }
         catch (Exception ex)
         {
             ctx.Errors?.Write(new ErrorRecord
             {
-                Category = ErrorCategory.OperationFailed,
+                Category = ex is FileNotFoundException ? ErrorCategory.ItemNotFound : ErrorCategory.OperationFailed,
                 Message = $"Compress-Archive failed: {ex.Message}",
                 Operation = "compress-archive",
                 Phase = ErrorPhase.Operation,
@@ -106,48 +74,6 @@ public sealed class CompressArchiveCommand : ICommand<CompressArchiveCommand.Arg
 
         await ctx.Host.WriteOutputLineAsync(
             $"Created archive: {destPath}", ct).ConfigureAwait(false);
-    }
-
-    private static async Task CompressDirectoryAsync(
-        ZipArchive zip, string dirPath, CompressionLevel level, CancellationToken ct)
-    {
-        var dirName = System.IO.Path.GetFileName(System.IO.Path.TrimEndingDirectorySeparator(dirPath));
-        var files = Directory.EnumerateFiles(dirPath, "*", SearchOption.AllDirectories);
-
-        foreach (var file in files)
-        {
-            ct.ThrowIfCancellationRequested();
-            var relativePath = System.IO.Path.GetRelativePath(dirPath, file);
-            // 用正斜杠保持 zip 路径跨平台一致.
-            var entryName = string.IsNullOrEmpty(dirName)
-                ? relativePath.Replace('\\', '/')
-                : $"{dirName}/{relativePath.Replace('\\', '/')}";
-
-            // Update 模式下删除已有同名 entry.
-            var existing = zip.GetEntry(entryName);
-            existing?.Delete();
-
-            var entry = zip.CreateEntry(entryName, level);
-            await using var entryStream = entry.Open();
-            await using var fileStream = new FileStream(file, FileMode.Open, FileAccess.Read,
-                FileShare.Read, bufferSize: 81920, useAsync: true);
-            await fileStream.CopyToAsync(entryStream, ct).ConfigureAwait(false);
-        }
-    }
-
-    private static async Task CompressFileAsync(
-        ZipArchive zip, string filePath, CompressionLevel level, CancellationToken ct)
-    {
-        var entryName = System.IO.Path.GetFileName(filePath);
-
-        var existing = zip.GetEntry(entryName);
-        existing?.Delete();
-
-        var entry = zip.CreateEntry(entryName, level);
-        await using var entryStream = entry.Open();
-        await using var fileStream = new FileStream(filePath, FileMode.Open, FileAccess.Read,
-            FileShare.Read, bufferSize: 81920, useAsync: true);
-        await fileStream.CopyToAsync(entryStream, ct).ConfigureAwait(false);
     }
 
     private static CompressionLevel ParseCompressionLevel(string? level)

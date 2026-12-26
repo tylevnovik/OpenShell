@@ -1,48 +1,62 @@
-<Project Sdk="Microsoft.NET.Sdk">
+<Project>
+  <Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />
 
+  <!-- 该项目只是解决方案入口。运行和发布直接指向平台可执行文件，不需要额外启动器。 -->
   <PropertyGroup>
-    <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0</TargetFramework>
-    <RootNamespace>OpenShell.Gui.Host</RootNamespace>
-    <AssemblyName>openshell-gui</AssemblyName>
-    <RollForward>LatestMinor</RollForward>
-    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
-    <PublishSingleFile>true</PublishSingleFile>
-    <SelfContained>true</SelfContained>
-    <IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
-    <EnableCompressionInSingleFile>true</EnableCompressionInSingleFile>
-
-    <BaseOutputPath>$(RepoRoot)artifacts\bin\OpenShell\</BaseOutputPath>
-    <OutputPath>$(BaseOutputPath)$(Configuration)\</OutputPath>
-    <OutDir>$(OutputPath)</OutDir>
-    <CreateHardLinksForCopyAdditionalFilesIfPossible>true</CreateHardLinksForCopyAdditionalFilesIfPossible>
-    <CreateHardLinksForCopyLocalIfPossible>true</CreateHardLinksForCopyLocalIfPossible>
-    <CopyRetryCount>10</CopyRetryCount>
-    <CopyRetryDelayMilliseconds>50</CopyRetryDelayMilliseconds>
+    <EnableDefaultItems>false</EnableDefaultItems>
+    <IsPackable>false</IsPackable>
+    <IsPublishable>true</IsPublishable>
+    <DesktopRid Condition="'$(RuntimeIdentifier)' == ''">$(NETCoreSdkRuntimeIdentifier)</DesktopRid>
+    <DesktopRid Condition="'$(RuntimeIdentifier)' != ''">$(RuntimeIdentifier)</DesktopRid>
+    <NativeDesktop Condition="'$(DesktopRid)' == 'win-x64'">true</NativeDesktop>
+    <DesktopOutput>$(RepoRoot)artifacts\bin\OpenShell\$(Configuration)\</DesktopOutput>
+    <DesktopName>openshell-gui</DesktopName>
+    <DesktopName Condition="$(DesktopRid.StartsWith('win-'))">openshell-gui.exe</DesktopName>
+    <RunCommand>$(DesktopOutput)$(DesktopName)</RunCommand>
+    <RunArguments>$(StartArguments)</RunArguments>
+    <CargoProfile Condition="'$(Configuration)' == 'Release'">release</CargoProfile>
+    <CargoProfile Condition="'$(CargoProfile)' == ''">dev</CargoProfile>
+    <CargoFolder Condition="'$(CargoProfile)' == 'release'">release</CargoFolder>
+    <CargoFolder Condition="'$(CargoFolder)' == ''">debug</CargoFolder>
+    <DesktopCargoDir Condition="'$(DesktopCargoDir)' == ''">$(RepoRoot)target</DesktopCargoDir>
+    <NativeBinary>$(DesktopCargoDir)\$(CargoFolder)\openshell-gui.exe</NativeBinary>
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\OpenShell.Core\OpenShell.Core.csproj" />
-    <ProjectReference Include="..\OpenShell.Providers.FileSystem\OpenShell.Providers.FileSystem.csproj" />
-    <ProjectReference Include="..\OpenShell.Providers.Variables\OpenShell.Providers.Variables.csproj" />
-    <ProjectReference Include="..\OpenShell.Cli.Host\OpenShell.Cli.Host.csproj" ReferenceOutputAssembly="false" />
+    <DesktopProject Include="..\OpenShell.Cli.Host\OpenShell.Cli.Host.csproj" />
+    <DesktopProject Condition="'$(NativeDesktop)' != 'true'" Include="..\OpenShell.Gui.Compat\OpenShell.Gui.Compat.csproj" />
+    <ProjectReference Include="@(DesktopProject)" ReferenceOutputAssembly="false" Private="false" />
   </ItemGroup>
 
-  <ItemGroup>
-    <InternalsVisibleTo Include="OpenShell.Gui.Host.Tests" />
-  </ItemGroup>
+  <Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" />
 
-  <ItemGroup>
-    <PackageReference Include="Avalonia" />
-    <PackageReference Include="Avalonia.Desktop" />
-    <PackageReference Include="Avalonia.Themes.Fluent" />
-    <PackageReference Include="Avalonia.Fonts.Inter" />
-    <PackageReference Include="Avalonia.Controls.DataGrid" />
-    <PackageReference Include="Avalonia.ReactiveUI" />
-    <PackageReference Include="ReactiveUI" />
-    <PackageReference Include="System.Reactive" />
-    <PackageReference Include="Microsoft.Extensions.Hosting" />
-    <PackageReference Include="Microsoft.Extensions.Logging.Console" />
-  </ItemGroup>
+  <Target Name="InstallRustDesktop" AfterTargets="Build" Condition="'$(NativeDesktop)' == 'true' and '$(DesignTimeBuild)' != 'true'">
+    <Error Condition="'$(NETCoreSdkRuntimeIdentifier)' != 'win-x64'"
+           Text="Build the Windows x64 desktop on Windows x64 with the MSVC toolchain and Windows SDK." />
+    <!-- Cargo 的诊断使用 UTF-8，仓库和目标路径可能包含系统默认代码页以外的字符。 -->
+    <Exec WorkingDirectory="$(RepoRoot)" UseUtf8Encoding="Always" StdOutEncoding="utf-8" StdErrEncoding="utf-8"
+          Command="cargo build --locked --package openshell-gui --profile $(CargoProfile) --target-dir &quot;$(DesktopCargoDir)&quot;" />
+    <Copy SourceFiles="$(NativeBinary)" DestinationFiles="$(RunCommand)" SkipUnchangedFiles="true" />
+    <GetFileHash Files="$(NativeBinary)" Algorithm="SHA256">
+      <Output TaskParameter="Hash" PropertyName="NativeHash" />
+    </GetFileHash>
+    <WriteLinesToFile File="$(DesktopOutput)openshell-gui.native.sha256" Lines="$(NativeHash)"
+                      Overwrite="true" WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <FileWrites Include="$(RunCommand);$(DesktopOutput)openshell-gui.native.sha256" />
+    </ItemGroup>
+  </Target>
 
+  <!-- 覆盖 SDK 的空入口发布，依次发布真正的 CLI 和窗口，避免混入测试或旧 GUI 文件。 -->
+  <Target Name="BuildBeforeDesktopPublish" DependsOnTargets="Build" Condition="'$(NoBuild)' != 'true'" />
+  <Target Name="Publish" DependsOnTargets="BuildBeforeDesktopPublish">
+    <PropertyGroup>
+      <DesktopDist>$([System.IO.Path]::GetFullPath('$(PublishDir)'))</DesktopDist>
+    </PropertyGroup>
+    <MSBuild Projects="@(DesktopProject)" Targets="Publish" BuildInParallel="false"
+             Properties="Configuration=$(Configuration);PublishDir=$(DesktopDist);RuntimeIdentifier=$(DesktopRid);SelfContained=true" />
+    <Copy Condition="'$(NativeDesktop)' == 'true'" SourceFiles="$(RunCommand)" DestinationFolder="$(DesktopDist)" />
+    <Copy SourceFiles="$(RepoRoot)ThirdPartyNotices.md" DestinationFolder="$(DesktopDist)" />
+  </Target>
 </Project>

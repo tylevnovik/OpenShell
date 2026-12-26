@@ -286,11 +286,8 @@ public sealed class InMemoryCredentialProvider : ICredentialProvider
     private static string BuildSecretKey(string host, string user)
         => $"sftp/{host}/{user}";
 
-    private static string GetDefaultFilePath()
-    {
-        var userProfile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-        return Path.Combine(userProfile, ".openshell", "sftp-credentials.json");
-    }
+    // 与日志、收藏和会话共用同一个持久化根，便携实例和测试不能读写默认用户的账户。
+    private static string GetDefaultFilePath() => Path.Combine(OpenShellPaths.Root, "sftp-credentials.json");
 
     /// <summary>JSON 序列化 DTO, 与 <see cref="SftpCredentials"/> 字段对应 (camelCase)。</summary>
     private sealed record CredRecord

@@ -10,12 +10,11 @@ namespace OpenShell.Providers.Remote.Tests;
 /// <summary>
 /// SftpProvider 契约测试。Per ADR-0019, ADR-0001, ADR-0033.
 /// 继承 ProviderContractTests, 自动覆盖 Info / Capabilities / InitialiseAsync 契约。
-/// 注意: GetItem / GetChildren / AllAsyncMethods_AcceptCancellation 等需要真实 SFTP 服务器,
-/// 此处用 Skip 标记 (M4 阶段: 单元测试覆盖路径解析与凭据, 集成测试留待后续接入 SSH test container)。
+/// 读取不存在路径的契约与 SftpIntegrationTests 共用环境变量及条件发现。
 /// </summary>
 public class SftpProviderContractTests : ProviderContractTests<SftpProvider>, IDisposable
 {
-    private readonly SftpProvider _provider = new(new NullCredentialProvider());
+    private readonly SftpProvider _provider = new(new ContractCredentials());
 
     protected override SftpProvider CreateProvider() => _provider;
 
@@ -29,22 +28,21 @@ public class SftpProviderContractTests : ProviderContractTests<SftpProvider>, ID
         };
     }
 
-    // 跳过基类的 GetItemAsync_Nonexistent_ReturnsNull:
-    // SftpProvider.GetItemAsync 在凭据缺失时抛 SftpProviderException (AuthenticationFailed),
-    // 而不是返回 null —— 这是连接建立失败, 不是路径不存在。
-    // 真实"路径不存在返回 null"语义需用 SSH test container 集成测试验证。
-    [Fact(Skip = "infra: GetItemAsync requires a real SFTP server; without credentials it throws SftpProviderException. Integration test will be added when an SSH test container is wired up.")]
-    public override async Task GetItemAsync_Nonexistent_ReturnsNull()
+    // 仅两个只读契约接入真实服务器。取消契约仍使用没有匹配凭据的隔离地址。
+    protected override ItemPath GetNonexistentPath()
     {
-        await Task.CompletedTask;
+        var root = Environment.GetEnvironmentVariable("OPENSHELL_TEST_SFTP_ROOT")?.Trim('/') ?? "";
+        return new ItemPath("sftp", $"{SftpTestEnv.User}@{SftpTestEnv.Host}:{SftpTestEnv.Port}/{root}")
+            .Combine("__definitely_not_exists__" + Guid.NewGuid().ToString("N"));
     }
 
-    // 跳过基类的 GetChildrenAsync_Nonexistent_ReturnsEmpty, 同上原因。
-    [Fact(Skip = "infra: GetChildrenAsync requires a real SFTP server; without credentials it throws SftpProviderException. Integration test will be added when an SSH test container is wired up.")]
-    public override async Task GetChildrenAsync_Nonexistent_ReturnsEmpty()
-    {
-        await Task.CompletedTask;
-    }
+    [SftpIntegrationFact]
+    public override Task GetItemAsync_Nonexistent_ReturnsNull() =>
+        base.GetItemAsync_Nonexistent_ReturnsNull();
+
+    [SftpIntegrationFact]
+    public override Task GetChildrenAsync_Nonexistent_ReturnsEmpty() =>
+        base.GetChildrenAsync_Nonexistent_ReturnsEmpty();
 
     [Fact]
     public void Info_Name_IsSftp()
@@ -84,12 +82,11 @@ public class SftpProviderContractTests : ProviderContractTests<SftpProvider>, ID
         _provider.Dispose();
     }
 
-    /// <summary>
-    /// 测试用 ICredentialProvider 桩: 永远返回 null, 模拟"未配置任何凭据"的场景。
-    /// 用于契约测试构造 SftpProvider (构造函数要求 ICredentialProvider 非空)。
-    /// </summary>
-    private sealed class NullCredentialProvider : ICredentialProvider
+    private sealed class ContractCredentials : ICredentialProvider
     {
-        public SftpCredentials? GetCredentials(string host, string user) => null;
+        public SftpCredentials? GetCredentials(string host, string user) =>
+            SftpTestEnv.IsConfigured && host == SftpTestEnv.Host && user == SftpTestEnv.User
+                ? new SftpCredentials { Host = host, User = user, Port = SftpTestEnv.Port, Password = SftpTestEnv.Password! }
+                : null;
     }
 }

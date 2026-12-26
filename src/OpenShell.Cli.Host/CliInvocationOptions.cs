@@ -6,6 +6,7 @@ namespace OpenShell.Cli.Host;
 internal enum CliInvocationMode
 {
     Interactive,
+    DesktopBridge,
     Command,
     File,
     Help,
@@ -47,6 +48,7 @@ internal static class CliInvocationParser
         ExecutionPolicy? executionPolicy = null;
         var skipProfile = false;
         var startIpcServer = false;
+        var desktop = false;
         var showHelp = false;
         var showVersion = false;
 
@@ -76,6 +78,11 @@ internal static class CliInvocationParser
                 case "-profile":
                     if (!TryReadValue(args, ref index, argument, out profilePath, out var profileError))
                         return CliInvocationParseResult.Failure(profileError!);
+                    break;
+
+                case "--desktop-bridge":
+                    desktop = true;
+                    skipProfile = true;
                     break;
 
                 case "--ipc-server":
@@ -120,6 +127,14 @@ internal static class CliInvocationParser
                 default:
                     return CliInvocationParseResult.Failure($"Unknown option or argument '{argument}'.");
             }
+        }
+
+        if (desktop)
+        {
+            if (commandText is not null || filePath is not null || sessionName is not null ||
+                startIpcServer || profilePath is not null || executionPolicy is not null || showHelp || showVersion)
+                return CliInvocationParseResult.Failure("Desktop bridge accepts only --noprofile.");
+            return CliInvocationParseResult.Success(Create(CliInvocationMode.DesktopBridge));
         }
 
         if (showHelp && showVersion)

@@ -11,7 +11,8 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\OpenShell.Gui.Host\OpenShell.Gui.Host.csproj" />
+    <ProjectReference Include="..\..\src\OpenShell.Gui.Host\OpenShell.Gui.Host.csproj" ReferenceOutputAssembly="false" Private="false" />
+    <ProjectReference Include="..\..\src\OpenShell.Gui.Compat\OpenShell.Gui.Compat.csproj" />
     <ProjectReference Include="..\..\src\OpenShell.Core\OpenShell.Core.csproj" />
     <ProjectReference Include="..\OpenShell.TestUtils\OpenShell.TestUtils.csproj" />
   </ItemGroup>

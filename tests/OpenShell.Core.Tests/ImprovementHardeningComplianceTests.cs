@@ -8,7 +8,7 @@ using OpenShell.Items;
 using OpenShell.Preview;
 using OpenShell.Paths;
 using OpenShell.Providers;
-using SixLabors.ImageSharp;
+using SkiaSharp;
 using System.Reactive.Linq;
 using Xunit;
 
@@ -201,18 +201,10 @@ public sealed class ImprovementHardeningComplianceTests
             (path, ct) => Task.FromResult<Stream>(File.OpenRead(ToLocalPath(path))));
 
         // IH-009: 常见光栅格式必须能渲染为 Image (统一转 PNG)。
-        foreach (var (ext, encoder) in new (string, SixLabors.ImageSharp.Formats.IImageEncoder)[]
-        {
-            (".png", new SixLabors.ImageSharp.Formats.Png.PngEncoder()),
-            (".jpg", new SixLabors.ImageSharp.Formats.Jpeg.JpegEncoder()),
-            (".bmp", new SixLabors.ImageSharp.Formats.Bmp.BmpEncoder()),
-            (".gif", new SixLabors.ImageSharp.Formats.Gif.GifEncoder()),
-            (".webp", new SixLabors.ImageSharp.Formats.Webp.WebpEncoder()),
-        })
+        foreach (var ext in new[] { ".png", ".jpg", ".bmp", ".gif", ".webp" })
         {
             var file = temp.GetFullPath($"sample{ext}");
-            using (var img = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(48, 32))
-                img.Save(file, encoder);
+            await File.WriteAllBytesAsync(file, SampleImage(ext));
 
             var preview = await previewer.CreatePreviewAsync(
                 FileItem(file), PreviewOptions(), CancellationToken.None);
@@ -240,10 +232,38 @@ public sealed class ImprovementHardeningComplianceTests
         var smallLimitPreviewer = new ImagePreviewer(
             (path, ct) => Task.FromResult<Stream>(File.OpenRead(ToLocalPath(path))), maxInputBytes: 16);
         var tooLarge = temp.GetFullPath("large.png");
-        using (var img = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgba32>(64, 64))
-            img.Save(tooLarge, new SixLabors.ImageSharp.Formats.Png.PngEncoder());
+        await File.WriteAllBytesAsync(tooLarge, SampleImage(".png"));
         (await smallLimitPreviewer.CreatePreviewAsync(FileItem(tooLarge), PreviewOptions(), CancellationToken.None))
             .Should().BeOfType<PreviewViewModel.NotSupported>();
+    }
+
+    // Skia 的编码器没有 BMP 和 GIF，固定使用 48 × 32 空白图作为输入。
+    private static byte[] SampleImage(string ext)
+    {
+        if (ext == ".gif")
+        {
+            var header = Convert.FromBase64String("R0lGODlhMAAgAPcBAA==");
+            var frame = Convert.FromBase64String("IfkEAQAAAQAsAAAAADAAIAAHCEEAAwgcSLCgwYMIEypcyLChw4cQI0qcSLGixYsYM2rcyLGjx48gQ4ocSbKkyZMoU6pcybKly5cwY8qcSbOmzZkBAQA7");
+            return [.. header, .. new byte[768], .. frame];
+        }
+        if (ext == ".bmp")
+        {
+            using var output = new MemoryStream();
+            using var writer = new BinaryWriter(output);
+            writer.Write("BM"u8);
+            foreach (var n in new[] { 54 + 48 * 32 * 3, 0, 54, 40, 48, 32, 1 | (24 << 16) }) writer.Write(n);
+            writer.Write(new byte[24 + 48 * 32 * 3]);
+            return output.ToArray();
+        }
+        using var bitmap = new SKBitmap(48, 32);
+        bitmap.Erase(SKColors.CornflowerBlue);
+        using var encoded = bitmap.Encode(ext switch
+        {
+            ".jpg" => SKEncodedImageFormat.Jpeg,
+            ".webp" => SKEncodedImageFormat.Webp,
+            _ => SKEncodedImageFormat.Png,
+        }, 95);
+        return encoded.ToArray();
     }
 
     private static IItem FileItem(string fullPath)

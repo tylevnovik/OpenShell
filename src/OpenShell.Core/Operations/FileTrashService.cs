@@ -9,7 +9,7 @@ namespace OpenShell.Operations;
 /// Trash 目录结构:
 /// <code>
 /// ~/.openshell/trash/
-/// └── 2026-07-07T15-30-00-{guid8}/
+/// └── 2026-07-07T15-30-00-{guid}/
 ///     ├── manifest.json   # 含 Id, OriginalPath, TrashedAt
 ///     └── file.txt        # 原 file/dir 内容
 /// </code>
@@ -48,7 +48,8 @@ public sealed class FileTrashService : ITrashService
                 "TODO: implement cross-provider trash via IContentProvider extraction.");
         }
 
-        var fsPath = ToFsPath(path);
+        var fsPath = Path.GetFullPath(ToFsPath(path));
+        path = new ItemPath("fs", fsPath);
         if (!File.Exists(fsPath) && !Directory.Exists(fsPath))
         {
             throw new FileNotFoundException($"Not found: {path.Display}", fsPath);
@@ -57,23 +58,17 @@ public sealed class FileTrashService : ITrashService
         var id = Guid.NewGuid();
         var trashedAt = DateTimeOffset.UtcNow;
         var timestamp = trashedAt.UtcDateTime.ToString("yyyy-MM-ddTHH-mm-ss");
-        // 加 guid8 后缀避免同秒级 trash 目录冲突。
-        var dirName = $"{timestamp}-{id.ToString("N")[..8]}";
+        // 加 guid 后缀避免同秒级 trash 目录冲突。
+        var dirName = $"{timestamp}-{id:N}";
         var trashDir = Path.Combine(_trashRoot, dirName);
         Directory.CreateDirectory(trashDir);
 
         var name = GetFileNameOrDirName(fsPath);
-        var trashContentPath = Path.Combine(trashDir, name);
-
-        // 移动文件或目录到 trash 目录。
-        if (Directory.Exists(fsPath))
-        {
-            Directory.Move(fsPath, trashContentPath);
-        }
-        else
-        {
-            File.Move(fsPath, trashContentPath);
-        }
+        // 文件名不能和回收元数据重合，同时沿用旧记录的单载荷目录格式。
+        var trashContentPath = Path.Combine(trashDir,
+            name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase) ? "payload" : name);
+        if (!OperatingSystem.IsWindows())
+            File.SetUnixFileMode(trashDir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
 
         // 写 manifest.json (含 Id / OriginalPath / TrashedAt)。
         var manifest = new TrashManifest
@@ -85,10 +80,21 @@ public sealed class FileTrashService : ITrashService
         };
         var manifestPath = Path.Combine(trashDir, "manifest.json");
         var manifestJson = JsonSerializer.Serialize(manifest, _jsonOptions);
-        await File.WriteAllTextAsync(manifestPath, manifestJson, cancellationToken).ConfigureAwait(false);
-
-        // TODO: Unix 设置文件权限 0600 (chmod); Windows ACL 限当前用户 (ADR-0020 §10 约束, M5 简化为不处理)。
-        SetUnixFilePermissions0600(trashDir);
+        try
+        {
+            // 先完成记录落盘，避免取消或磁盘写满后原件已移动而无法恢复。
+            await File.WriteAllTextAsync(manifestPath, manifestJson, cancellationToken).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            await LocalTransfer.MoveAsync(fsPath, trashContentPath, false, null, null, cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            // 跨卷复制已经发布但清理原位置失败时，必须保留副本和还原信息。
+            if (Path.Exists(trashContentPath)) throw;
+            try { File.Delete(manifestPath); Directory.Delete(trashDir); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* 保留现场 */ }
+            throw;
+        }
 
         var trashItemPath = new ItemPath
         {
@@ -107,71 +113,35 @@ public sealed class FileTrashService : ITrashService
         };
     }
 
+    // 历史版本仅用 ID 前八位作为目录后缀。
+    private static bool MatchesId(string dir, string token) =>
+        dir.EndsWith("-" + token, StringComparison.OrdinalIgnoreCase) ||
+        dir.EndsWith("-" + token[..8], StringComparison.OrdinalIgnoreCase);
+
     /// <inheritdoc />
     public async ValueTask RestoreAsync(Guid trashEntryId, CancellationToken cancellationToken = default)
     {
-        if (!Directory.Exists(_trashRoot)) return;
+        if (!Directory.Exists(_trashRoot)) throw new FileNotFoundException("Trash directory not found.");
 
-        foreach (var dir in Directory.GetDirectories(_trashRoot))
+        var token = trashEntryId.ToString("N");
+        foreach (var dir in Directory.EnumerateDirectories(_trashRoot))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var manifestPath = Path.Combine(dir, "manifest.json");
-            if (!File.Exists(manifestPath)) continue;
+            if (!MatchesId(dir, token)) continue;
+            var entry = ReadEntry(dir);
+            if (entry is null || entry.Id != trashEntryId) continue;
+            var original = ToFsPath(entry.OriginalPath);
+            var parent = Path.GetDirectoryName(original)!;
+            if (Path.Exists(original)) throw new IOException($"Destination already exists: {original}");
+            Directory.CreateDirectory(parent);
+            await LocalTransfer.MoveAsync(ToFsPath(entry.TrashPath), original, false, null, null, cancellationToken)
+                .ConfigureAwait(false);
 
-            TrashManifest? manifest;
-            try
-            {
-                var text = await File.ReadAllTextAsync(manifestPath, cancellationToken).ConfigureAwait(false);
-                manifest = JsonSerializer.Deserialize<TrashManifest>(text, _jsonOptions);
-            }
-            catch (JsonException) { continue; }
-            catch (IOException) { continue; }
-
-            if (manifest?.Id != trashEntryId) continue;
-
-            // 找到 manifest 之外的内容文件/目录。
-            var entries = Directory.GetFileSystemEntries(dir);
-            string? contentPath = null;
-            foreach (var e in entries)
-            {
-                if (!string.Equals(Path.GetFileName(e), "manifest.json", StringComparison.OrdinalIgnoreCase))
-                {
-                    contentPath = e;
-                    break;
-                }
-            }
-
-            if (contentPath is null) return;
-
-            var originalPath = ItemPath.Parse(manifest.OriginalPath);
-            if (originalPath.Provider != "fs")
-            {
-                throw new NotSupportedException(
-                    $"Restore only supports fs provider, got '{originalPath.Provider}'.");
-            }
-
-            var fsOriginal = ToFsPath(originalPath);
-            var parent = Path.GetDirectoryName(fsOriginal);
-            if (!string.IsNullOrEmpty(parent))
-            {
-                Directory.CreateDirectory(parent);
-            }
-
-            // 移回原位置。
-            if (Directory.Exists(contentPath))
-            {
-                Directory.Move(contentPath, fsOriginal);
-            }
-            else
-            {
-                File.Move(contentPath, fsOriginal);
-            }
-
-            // 清理空 trash 目录 (含 manifest.json)。
-            try { Directory.Delete(dir, recursive: true); }
-            catch (IOException) { /* ignore */ }
+            try { File.Delete(Path.Combine(dir, "manifest.json")); Directory.Delete(dir); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { /* 已成功还原 */ }
             return;
         }
+        throw new FileNotFoundException($"Trash entry {trashEntryId} not found.");
     }
 
     /// <inheritdoc />
@@ -224,42 +194,56 @@ public sealed class FileTrashService : ITrashService
     public ValueTask<IReadOnlyList<TrashEntry>> ListAsync(CancellationToken cancellationToken = default)
     {
         var entries = new List<TrashEntry>();
-        if (!Directory.Exists(_trashRoot))
+        if (Directory.Exists(_trashRoot))
         {
-            return ValueTask.FromResult<IReadOnlyList<TrashEntry>>(entries);
-        }
-
-        foreach (var dir in Directory.GetDirectories(_trashRoot))
-        {
-            var manifestPath = Path.Combine(dir, "manifest.json");
-            if (!File.Exists(manifestPath)) continue;
-
-            TrashManifest? manifest;
-            try
+            foreach (var dir in Directory.EnumerateDirectories(_trashRoot))
             {
-                var text = File.ReadAllText(manifestPath);
-                manifest = JsonSerializer.Deserialize<TrashManifest>(text, _jsonOptions);
+                cancellationToken.ThrowIfCancellationRequested();
+                if (ReadEntry(dir) is { } entry) entries.Add(entry);
             }
-            catch (JsonException) { continue; }
-            catch (IOException) { continue; }
+        }
+        return ValueTask.FromResult<IReadOnlyList<TrashEntry>>(entries);
+    }
 
-            if (manifest is null) continue;
+    // 列表和真正还原时使用同一份校验。缺件、无效清单或有歧义的目录留在原地。
+    private TrashEntry? ReadEntry(string dir)
+    {
+        try
+        {
+            var file = new FileInfo(Path.Combine(dir, "manifest.json"));
+            if (!file.Exists || file.Length > 256 * 1024 ||
+                (file.Attributes & FileAttributes.ReparsePoint) != 0 ||
+                (File.GetAttributes(dir) & FileAttributes.ReparsePoint) != 0) return null;
+            var manifest = JsonSerializer.Deserialize<TrashManifest>(File.ReadAllText(file.FullName), _jsonOptions);
+            if (manifest is null || manifest.Id == Guid.Empty || string.IsNullOrWhiteSpace(manifest.OriginalPath))
+                return null;
+            if (!MatchesId(dir, manifest.Id.ToString("N"))) return null;
+            var original = manifest.OriginalPath.StartsWith("fs::", StringComparison.OrdinalIgnoreCase)
+                ? new ItemPath("fs", manifest.OriginalPath[4..]) : ItemPath.Parse(manifest.OriginalPath);
+            var target = ToFsPath(original);
+            if (original.Provider != "fs" || !Path.IsPathFullyQualified(target) ||
+                Path.GetDirectoryName(target) is null || GetFileNameOrDirName(target) != manifest.Name)
+                return null;
 
-            var trashItemPath = new ItemPath
-            {
-                Provider = "fs",
-                InternalPath = dir.Replace('\\', '/'),
-            };
-            entries.Add(new TrashEntry
+            var entries = Directory.EnumerateFileSystemEntries(dir)
+                .Where(e => Path.GetFileName(e) != "manifest.json").Take(2).ToArray();
+            if (entries.Length != 1) return null;
+            var expected = manifest.Name.Equals("manifest.json", StringComparison.OrdinalIgnoreCase)
+                ? "payload" : manifest.Name;
+            if (Path.GetFileName(entries[0]) != expected) return null;
+            return new TrashEntry
             {
                 Id = manifest.Id,
-                OriginalPath = ItemPath.Parse(manifest.OriginalPath),
-                TrashPath = trashItemPath,
+                OriginalPath = original,
+                TrashPath = new ItemPath("fs", entries[0]),
                 TrashedAt = manifest.TrashedAt,
-            });
+                SizeBytes = TryGetSize(entries[0]),
+            };
         }
-
-        return ValueTask.FromResult<IReadOnlyList<TrashEntry>>(entries);
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or ArgumentException)
+        {
+            return null;
+        }
     }
 
     /// <inheritdoc />
@@ -291,16 +275,8 @@ public sealed class FileTrashService : ITrashService
     {
         try
         {
-            if (Directory.Exists(path))
-            {
-                var dirInfo = new DirectoryInfo(path);
-                long sum = 0;
-                foreach (var fi in dirInfo.EnumerateFiles("*", SearchOption.AllDirectories))
-                {
-                    sum += fi.Length;
-                }
-                return sum;
-            }
+            // 移动完成后不再递归遍历整个目录，也不跟随符号链接。
+            if (Directory.Exists(path)) return null;
             if (File.Exists(path))
             {
                 return new FileInfo(path).Length;
@@ -308,24 +284,6 @@ public sealed class FileTrashService : ITrashService
         }
         catch { /* ignore */ }
         return null;
-    }
-
-    /// <summary>Unix 设置目录权限 0600 (仅 owner 可读写); Windows 留 TODO (ACL 处理简化)。</summary>
-    private static void SetUnixFilePermissions0600(string path)
-    {
-        // Pre-existing fix: OperatingSystem.IsUnix() 不存在于 .NET BCL,
-        // 等价语义为 !OperatingSystem.IsWindows() (Linux + macOS + BSD)。
-        if (OperatingSystem.IsWindows()) return;
-        try
-        {
-            // 0600 = owner read/write only.
-            const int ownerReadWrite = 0x180;  // S_IRUSR | S_IWUSR
-            System.IO.File.SetUnixFileMode(path, (UnixFileMode)ownerReadWrite);
-        }
-        catch
-        {
-            // 权限设置失败不阻断 trash 流程。
-        }
     }
 
     /// <summary>Trash manifest 元数据, 持久化为 manifest.json。</summary>

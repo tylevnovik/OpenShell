@@ -142,9 +142,11 @@ public sealed class VideoPreviewer : IPreviewer
             var bytes = await File.ReadAllBytesAsync(tempPng, ct).ConfigureAwait(false);
             if (bytes.Length < 8) return (null, 0, 0);
 
-            // 用 ImageSharp 读取真实尺寸 (PNG IHDR), 与 Image 预览一致。
-            using var image = SixLabors.ImageSharp.Image.Load(bytes);
-            return (bytes, image.Width, image.Height);
+            // 只读 PNG 头部获取尺寸，不重复解码 ffmpeg 产出的缩略图。
+            using var data = SkiaSharp.SKData.CreateCopy(bytes);
+            using var codec = SkiaSharp.SKCodec.Create(data);
+            if (codec is null || codec.EncodedFormat != SkiaSharp.SKEncodedImageFormat.Png) return (null, 0, 0);
+            return (bytes, codec.Info.Width, codec.Info.Height);
         }
         catch (OperationCanceledException)
         {

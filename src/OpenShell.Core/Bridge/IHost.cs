@@ -39,4 +39,8 @@ public readonly record struct OperationProgress(
     long Completed,
     long? Total,
     string? Status,
-    bool IsCompleted = false);
+    bool IsCompleted = false)
+{
+    /// <summary>当前传输的单项名称。客户端无需从本地化的状态文本中解析路径。</summary>
+    public string? ItemName { get; init; }
+}

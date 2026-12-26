@@ -38,12 +38,12 @@ public sealed class OperationEngine : IOperationEngine
         CopyOptions? options = null,
         IProgress<OperationProgress>? progress = null,
         CancellationToken cancellationToken = default)
-        => await CopyCoreAsync(source, destination, options, progress, cancellationToken, pause: null)
+        => await CopyCoreAsync(source, destination, options, progress, cancellationToken, pause: options?.Pause)
             .ConfigureAwait(false);
 
     /// <summary>
     /// 复制核心逻辑 (Per ADR-0044 §8): 支持可选暂停信号。
-    /// 旧 <see cref="CopyAsync"/> 传 null (无暂停); <see cref="BeginCopy"/> 传 handle 的暂停信号。
+    /// 旧 <see cref="CopyAsync"/> 使用 options.Pause; <see cref="BeginCopy"/> 传 handle 的暂停信号。
     /// </summary>
     private async ValueTask<OperationResult> CopyCoreAsync(
         ItemPath source,
@@ -60,8 +60,29 @@ public sealed class OperationEngine : IOperationEngine
 
         try
         {
-            (bytes, items) = await CopyInternalAsync(source, destination, options, errors, progress, cancellationToken, pause)
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BufferSize);
+            if (pause is not null) await pause.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (source.Provider == "fs" && destination.Provider == "fs")
+                LocalTransfer.GuardDestination(source.InternalPath, destination.InternalPath);
+
+            // 本地新文件/目录先在同卷写入，竞争创建在最后改名时由文件系统裁决。
+            // 旧 CLI 显式要求的目录合并继续保留逐项错误报告。
+            bool local = destination.Provider == "fs" && _providers.ResolveCapability<IExclusiveContentWriterProvider>(destination) is not null;
+            if (local && options.RequireNew && Path.Exists(destination.InternalPath))
+                throw new ItemAlreadyExistsException($"Destination exists: {destination.Display}.");
+            bool stageCopy = local && (options.RequireNew || !Directory.Exists(destination.InternalPath));
+            using var stage = stageCopy ? new LocalStage(destination.InternalPath) : null;
+            var output = stage is null ? destination : destination with { InternalPath = stage.Payload.Replace('\\', '/') };
+            (bytes, items) = await CopyInternalAsync(source, output, options, errors, progress, cancellationToken, pause)
                 .ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            if (pause is not null) await pause.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (stage is not null)
+            {
+                if (errors.Count != 0) return OperationResult.Partial(0, 0, errors);
+                stage.Publish(options.Force && !options.RequireNew);
+            }
         }
         catch (OperationCanceledException)
         {
@@ -102,12 +123,17 @@ public sealed class OperationEngine : IOperationEngine
 
         if (item.Kind is ItemKind.Directory or ItemKind.Container)
         {
+            if (source.Provider == "fs" && (File.GetAttributes(source.InternalPath) & FileAttributes.ReparsePoint) != 0)
+                throw new IOException($"Cannot recursively copy a directory link: {source.Display}");
             // For a directory, create it on the destination (if mutator available) and recurse.
             var dstMutator = _providers.ResolveCapability<IItemMutatorProvider>(destination);
             if (dstMutator is not null)
             {
-                try { await dstMutator.CreateDirectoryAsync(destination, ct).ConfigureAwait(false); }
-                catch { /* may already exist; ignore */ }
+                var dstProvider = _providers.ResolveCapability<IItemProvider>(destination);
+                var prior = dstProvider is null ? null : await dstProvider.GetItemAsync(destination, ct).ConfigureAwait(false);
+                if (prior is null) await dstMutator.CreateDirectoryAsync(destination, ct).ConfigureAwait(false);
+                else if (prior.Kind is not (ItemKind.Directory or ItemKind.Container))
+                    throw new IOException($"Not a directory: {destination.Display}");
             }
 
             if (!options.Recurse)
@@ -122,6 +148,9 @@ public sealed class OperationEngine : IOperationEngine
                 ct.ThrowIfCancellationRequested();
                 // 暂停检查点: 每处理一个子项前等待暂停信号释放。Per ADR-0044 §8.
                 if (pause is not null) await pause.WaitAsync(ct).ConfigureAwait(false);
+                if (destination.Provider == "fs" && (child.Name is "" or "." or ".." ||
+                    child.Name.Contains('/') || child.Name.Contains('\\') || child.Name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0))
+                    throw new IOException("Invalid child name.");
                 var childDest = destination.Combine(child.Name);
                 try
                 {
@@ -163,7 +192,9 @@ public sealed class OperationEngine : IOperationEngine
             }
 
             await using var srcStream = await srcContent.OpenReadAsync(source, ct).ConfigureAwait(false);
-            await using var dstStream = await dstWriter.OpenWriteAsync(destination, ct).ConfigureAwait(false);
+            await using var dstStream = !options.Force && dstWriter is IExclusiveContentWriterProvider exclusive
+                ? await exclusive.OpenNewWriteAsync(destination, ct).ConfigureAwait(false)
+                : await dstWriter.OpenWriteAsync(destination, ct).ConfigureAwait(false);
 
             var buf = new byte[options.BufferSize];
             int read;
@@ -172,7 +203,7 @@ public sealed class OperationEngine : IOperationEngine
             {
                 await dstStream.WriteAsync(buf.AsMemory(0, read), ct).ConfigureAwait(false);
                 fileBytes += read;
-                progress?.Report(new OperationProgress(fileBytes, item.Size, $"copying {item.Name}", IsCompleted: false));
+                progress?.Report(new OperationProgress(fileBytes, item.Size, $"copying {item.Name}") { ItemName = item.Name });
                 // 暂停检查点: 每写入一个缓冲区后等待暂停信号释放。Per ADR-0044 §8.
                 if (pause is not null) await pause.WaitAsync(ct).ConfigureAwait(false);
             }
@@ -190,12 +221,12 @@ public sealed class OperationEngine : IOperationEngine
         MoveOptions? options = null,
         IProgress<OperationProgress>? progress = null,
         CancellationToken cancellationToken = default)
-        => await MoveCoreAsync(source, destination, options, progress, cancellationToken, pause: null)
+        => await MoveCoreAsync(source, destination, options, progress, cancellationToken, pause: options?.Pause)
             .ConfigureAwait(false);
 
     /// <summary>
     /// 移动核心逻辑 (Per ADR-0044 §8): 支持可选暂停信号。
-    /// 旧 <see cref="MoveAsync"/> 传 null (无暂停); <see cref="BeginMove"/> 传 handle 的暂停信号。
+    /// 旧 <see cref="MoveAsync"/> 使用 options.Pause; <see cref="BeginMove"/> 传 handle 的暂停信号。
     /// </summary>
     private async ValueTask<OperationResult> MoveCoreAsync(
         ItemPath source,
@@ -208,7 +239,22 @@ public sealed class OperationEngine : IOperationEngine
         options ??= new MoveOptions();
         try
         {
-            // Strategy: copy then delete. Same-provider providers may later expose a native move via mutator.
+            cancellationToken.ThrowIfCancellationRequested();
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(options.BufferSize);
+            if (pause is not null) await pause.WaitAsync(cancellationToken).ConfigureAwait(false);
+            if (source.Provider == "fs" && destination.Provider == "fs" &&
+                _providers.ResolveCapability<IExclusiveContentWriterProvider>(source) is not null)
+            {
+                var (count, transferred) = await LocalTransfer.MoveAsync(source.InternalPath, destination.InternalPath,
+                    options.Force, progress, pause, cancellationToken).ConfigureAwait(false);
+                progress?.Report(new OperationProgress(transferred, null, "done", IsCompleted: true));
+                return OperationResult.Successful(count, transferred, new OperationJournalEntry
+                {
+                    Operation = "move-item", Sources = [source], Destinations = [destination], ReverseOperation = "move-item"
+                });
+            }
+
+            // 非本地提供程序经通用能力复制，完整成功后才能删除源项目。
             var copyResult = await CopyCoreAsync(
                 source, destination,
                 new CopyOptions
@@ -221,7 +267,7 @@ public sealed class OperationEngine : IOperationEngine
                 },
                 progress, cancellationToken, pause).ConfigureAwait(false);
 
-            if (!copyResult.IsSuccess)
+            if (copyResult.Status != OperationStatus.Success)
                 return copyResult;
 
             // Delete source (physical, not trash — it's already been copied). 删除阶段不支持暂停。
@@ -230,7 +276,7 @@ public sealed class OperationEngine : IOperationEngine
                 new DeleteOptions { Recurse = true, UseTrash = false, StopOnError = options.StopOnError },
                 progress: null, cancellationToken).ConfigureAwait(false);
 
-            if (!deleteResult.IsSuccess)
+            if (deleteResult.Status != OperationStatus.Success)
                 return deleteResult;
 
             return OperationResult.Successful(
@@ -298,7 +344,8 @@ public sealed class OperationEngine : IOperationEngine
             var mutator = _providers.ResolveCapability<IItemMutatorProvider>(path)
                 ?? throw new CapabilityNotSupported($"Provider '{path.Provider}' does not implement IItemMutatorProvider; cannot delete.");
 
-            if ((item.Kind is ItemKind.Directory or ItemKind.Container) && options.Recurse)
+            // 本地文件系统由 Directory.Delete 处理递归，避免手动枚举并穿过联接点。
+            if (path.Provider != "fs" && (item.Kind is ItemKind.Directory or ItemKind.Container) && options.Recurse)
             {
                 var container = _providers.ResolveCapability<IContainerProvider>(path);
                 if (container is not null)
@@ -384,12 +431,17 @@ public sealed class OperationEngine : IOperationEngine
                 ? await itemProvider.GetItemAsync(path, cancellationToken).ConfigureAwait(false)
                 : null;
 
+            if (existing is not null && options.RequireNew)
+                throw new ItemAlreadyExistsException($"Destination exists: {path.Display}.");
             if (existing is null && options.CreateIfMissing)
             {
                 // Create empty file via content writer.
                 var writer = _providers.ResolveCapability<IContentWriterProvider>(path)
                     ?? throw new CapabilityNotSupported($"Provider '{path.Provider}' does not implement IContentWriterProvider; cannot create.");
-                await using var stream = await writer.OpenWriteAsync(path, cancellationToken).ConfigureAwait(false);
+                await using var stream = writer is IExclusiveContentWriterProvider exclusive
+                    ? await exclusive.OpenNewWriteAsync(path, cancellationToken).ConfigureAwait(false)
+                    : await writer.OpenWriteAsync(path, cancellationToken).ConfigureAwait(false);
+                if (options.RequireNew && options.Time is null) return OperationResult.Successful(1, 0);
                 await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
             }
 
@@ -423,7 +475,15 @@ public sealed class OperationEngine : IOperationEngine
             var mutator = _providers.ResolveCapability<IItemMutatorProvider>(path)
                 ?? throw new CapabilityNotSupported($"Provider '{path.Provider}' does not implement IItemMutatorProvider; cannot create directory.");
 
-            if (options.CreateIntermediate)
+            cancellationToken.ThrowIfCancellationRequested();
+            if (options.RequireNew && path.Provider == "fs" && mutator is IExclusiveContentWriterProvider)
+            {
+                using var stage = new LocalStage(path.InternalPath);
+                Directory.CreateDirectory(stage.Payload);
+                cancellationToken.ThrowIfCancellationRequested();
+                stage.Publish();
+            }
+            else if (options.CreateIntermediate)
             {
                 await CreateIntermediateAsync(path, mutator, cancellationToken).ConfigureAwait(false);
             }

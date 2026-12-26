@@ -85,13 +85,22 @@ internal sealed class Program
         // T-300/D-307: 非交互模式（-Command/-File）下，抑制 info 级别日志输出到 stdout，
         // 避免污染命令输出（等价 pwsh -noprofile 的干净 stdout 行为）。
         // 参考 PS ref ConsoleHost.Tests.ps1：进程级测试依赖 stdout 只包含命令输出。
-        var isNonInteractive = invocation.Mode is CliInvocationMode.Command or CliInvocationMode.File;
+        var desktop = invocation.Mode == CliInvocationMode.DesktopBridge;
+        var isNonInteractive = desktop || invocation.Mode is CliInvocationMode.Command or CliInvocationMode.File;
+        if (desktop)
+        {
+            // 协议独占原始标准流，插件日志、确认提示和命令输出不能成为协议消息。
+            if (!Console.IsInputRedirected || !Console.IsOutputRedirected)
+                return ExitCodes.InvalidArgument;
+            Console.SetIn(TextReader.Null);
+            Console.SetOut(TextWriter.Null);
+        }
 
         using var host = Microsoft.Extensions.Hosting.Host.CreateDefaultBuilder()
             .ConfigureLogging(l =>
             {
                 l.ClearProviders();
-                l.AddSimpleConsole(o =>
+                if (!desktop) l.AddSimpleConsole(o =>
                 {
                     o.SingleLine = true;
                     o.TimestampFormat = null;
@@ -491,6 +500,8 @@ internal sealed class Program
         {
             var cliHost = host.Services.GetRequiredService<CliHost>();
             // T-300: -Command / -File 非交互执行模式。跳过 REPL 循环，执行后直接退出。
+            if (desktop)
+                return await new DesktopBridge(cliHost).RunAsync();
             if (commandString is not null)
                 return await cliHost.RunCommandAsync(commandString);
             if (filePath is not null)
@@ -575,7 +586,7 @@ internal enum LangMode
     Ps1,
 }
 
-internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposable
+internal sealed partial class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposable
 {
     private readonly IProviderRegistry _providers;
     private readonly ICommandRegistry _commands;
@@ -882,7 +893,7 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
 
             // 变量查询：$? / $LASTEXITCODE / $env:NAME 等整行变量引用。
             // 修复 ADR-0042：替换 M1 硬编码 if 分支为统一变量解析。
-            if (VariableExpander.TryResolve(line, _vars, out var varValue))
+            if (TryReadVariable(line, out var varValue))
             {
                 Console.WriteLine(varValue?.ToString() ?? "");
                 continue;
@@ -897,9 +908,6 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
 
             // Alias/function expansion.
             line = AliasExpander.Expand(line, _aliases);
-
-            // 变量插值（双引号字符串内的 $var 展开）。
-            line = VariableExpander.Expand(line, _vars);
 
             // 记录命令开始前的错误数量，命令结束后只显示新增错误（避免重复显示）。
             // 修复 M1-8：DispatchAsync catch + RunAsync catch + RunAsync flush 三处都写导致重复。
@@ -969,9 +977,8 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
             catch (Exception ex) { Console.Error.WriteLine(T("tui.warn.profile", ex.Message)); }
         }
 
-        // Alias/变量展开（与 REPL 一致）。
+        // 变量在参数分词后插值，避免值中的空格和运算符影响命令结构。
         command = AliasExpander.Expand(command, _aliases);
-        command = VariableExpander.Expand(command, _vars);
 
         var errCountBefore = _errors.RecentErrors.Count;
         try
@@ -1139,6 +1146,15 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
         return result;
     }
 
+    private bool TryReadVariable(string line, out object? value)
+    {
+        value = null;
+        var word = line.Trim();
+        return word.StartsWith('$') && !word.Any(char.IsWhiteSpace) && !word.Contains('=') &&
+            !word.Contains(';') && !word.Contains('|') && !word.Contains('>') &&
+            VariableExpander.TryResolve(word, _vars, out value);
+    }
+
     private (string, bool verbose, bool json) StripGlobalSwitches(string line)
     {
         var verbose = _verbose;
@@ -1162,10 +1178,13 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
         // D-322: 输出重定向检测（> file）。在 AST/快路径分发前提取重定向目标。
         // 仅处理简单的 > file 形式（不含引号内的 >）。
         string? redirectFile = null;
-        var gtIdx = IndexOfRedirectOperator(line);
+        var gtIdx = CommandLineSyntax.FindOperator(line, '>');
         if (gtIdx >= 0)
         {
-            redirectFile = line[(gtIdx + 1)..].Trim().Trim('"');
+            var targets = CommandLineSyntax.Words(line[(gtIdx + 1)..], _vars);
+            if (targets.Count != 1 || targets[0].Value.Length == 0)
+                throw new CommandArgumentException("Expected one output path after '>'.");
+            redirectFile = targets[0].Value;
             line = line[..gtIdx].Trim();
         }
 
@@ -1194,25 +1213,6 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
         }
     }
 
-    /// <summary>D-322: 查找行中重定向操作符 > 的索引（跳过引号内的 >）。</summary>
-    private static int IndexOfRedirectOperator(string line)
-    {
-        var inQuote = false;
-        for (int i = 0; i < line.Length; i++)
-        {
-            var ch = line[i];
-            if (ch == '"') inQuote = !inQuote;
-            else if (ch == '>' && !inQuote && (i == 0 || line[i - 1] != '-'))
-            {
-                // 排除 -> 箭头（虽然不太可能在命令行出现）
-                // 确保 > 后面有空格或文件名（不是 >= 等运算符）
-                if (i + 1 >= line.Length || line[i + 1] != '=')
-                    return i;
-            }
-        }
-        return -1;
-    }
-
     private async Task DispatchCoreAsync(string line, CancellationToken ct)
     {
         // AST 路径：控制流 / 赋值 / 函数定义 / 多语句 / 脚本块。Per ADR-0045 §15.
@@ -1222,9 +1222,6 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
             await DispatchAstAsync(line, ct);
             return;
         }
-
-        var parts = SplitArgs(line);
-        if (parts.Count == 0) return;
 
         // Pipeline 调度：若包含 | 字符，尝试用 PipelineExecutor 串接节点。Per ADR-0010.
         if (line.Contains('|'))
@@ -1251,10 +1248,12 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
             // 若 TryExecute 返回 false（无 | 或单节点），继续走单命令路径。
         }
 
-        // Handle --help / -? as quick dispatch to Get-Help.
-        if (parts.Count >= 2 && (parts[^1] is "--help" or "-?"))
+        var parts = CommandLineSyntax.Words(line, _vars);
+        if (parts.Count == 0) return;
+        // 引号内的 --help 和 -? 是参数值。
+        if (parts.Count >= 2 && !parts[^1].Literal && (parts[^1].Value is "--help" or "-?"))
         {
-            var cmdName = parts[0];
+            var cmdName = parts[0].Value;
             var desc = _commands.Resolve(cmdName);
             if (desc is not null)
             {
@@ -1267,7 +1266,7 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
             }
         }
 
-        var cmdName0 = parts[0];
+        var cmdName0 = parts[0].Value;
         var desc0 = _commands.Resolve(cmdName0);
         if (desc0 is null)
         {
@@ -1293,7 +1292,7 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
         var argTokens = parts.Skip(1).ToArray();
         if (desc0.SupportsShouldProcess)
         {
-            (argTokens, var whatIf, var confirm) = StripShouldProcessCommonParams(argTokens);
+            (argTokens, var whatIf, var confirm) = CommandLineSyntax.StripCommonParams(argTokens);
             if (_services.GetService(typeof(IShouldProcessService)) is ShouldProcessService sp)
             {
                 sp.WhatIfPreference = whatIf;
@@ -1391,7 +1390,7 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
         }
 
         // 多语句（分号）
-        if (trimmed.Contains(';')) return true;
+        if (CommandLineSyntax.FindOperator(line, ';') >= 0) return true;
 
         // 控制流关键字开头
         foreach (var kw in s_astKeywords)
@@ -1526,8 +1525,8 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
         await ctx.Host.WriteItemsAsync(stream, ct);
     }
 
-    private static object ParseArgs(CommandDescriptor desc, string[] tokens)
-        => CommandArgumentBinder.Bind(desc, tokens, ConvertValue);
+    private static object ParseArgs(CommandDescriptor desc, CommandWord[] tokens)
+        => CommandArgumentBinder.BindWords(desc, tokens, ConvertValue);
 
     private static object? ConvertValue(Type targetType, string value)
     {
@@ -1576,67 +1575,6 @@ internal sealed class CliHost : OpenShell.IHost, ICommandLineExecutor, IDisposab
             return null;
         }
         return Convert.ChangeType(value, targetType);
-    }
-
-    private static List<string> SplitArgs(string line)
-    {
-        var result = new List<string>();
-        var inQuote = false;
-        var current = new System.Text.StringBuilder();
-        foreach (var ch in line)
-        {
-            if (ch == '"') { inQuote = !inQuote; continue; }
-            if (char.IsWhiteSpace(ch) && !inQuote)
-            {
-                if (current.Length > 0) { result.Add(current.ToString()); current.Clear(); }
-                continue;
-            }
-            current.Append(ch);
-        }
-        if (current.Length > 0) result.Add(current.ToString());
-        return result;
-    }
-
-    /// <summary>
-    /// ADR-0049 §11.2: strip <c>-WhatIf</c> / <c>-Confirm</c> (and their short aliases <c>-wi</c> /
-    /// <c>-cf</c>) from the token stream. These are common parameters handled by the host, not the
-    /// command. Case-insensitive per ADR-0049 §11. Returns the remaining tokens plus the parsed flags.
-    /// </summary>
-    private static (string[] remaining, bool whatIf, bool confirm) StripShouldProcessCommonParams(string[] tokens)
-    {
-        var remaining = new List<string>(tokens.Length);
-        var whatIf = false;
-        var confirm = false;
-        foreach (var t in tokens)
-        {
-            if (t.Equals("-WhatIf", StringComparison.OrdinalIgnoreCase)
-                || t.Equals("-wi", StringComparison.OrdinalIgnoreCase))
-            {
-                whatIf = true;
-                continue;
-            }
-            if (t.Equals("-Confirm", StringComparison.OrdinalIgnoreCase)
-                || t.Equals("-cf", StringComparison.OrdinalIgnoreCase))
-            {
-                confirm = true;
-                continue;
-            }
-            // -WhatIf:$false / -Confirm:$false form (PowerShell-style negation).
-            if (t.StartsWith("-WhatIf:", StringComparison.OrdinalIgnoreCase))
-            {
-                whatIf = !t.EndsWith(":$false", StringComparison.OrdinalIgnoreCase)
-                         && !t.EndsWith(":false", StringComparison.OrdinalIgnoreCase);
-                continue;
-            }
-            if (t.StartsWith("-Confirm:", StringComparison.OrdinalIgnoreCase))
-            {
-                confirm = !t.EndsWith(":$false", StringComparison.OrdinalIgnoreCase)
-                          && !t.EndsWith(":false", StringComparison.OrdinalIgnoreCase);
-                continue;
-            }
-            remaining.Add(t);
-        }
-        return (remaining.ToArray(), whatIf, confirm);
     }
 
     public void Dispose()

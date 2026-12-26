@@ -178,7 +178,7 @@ public sealed class UsnJournalIndexer : IDisposable
             {
                 RecurseSubdirectories = true,
                 IgnoreInaccessible = true,
-                AttributesToSkip = 0,
+                AttributesToSkip = FileAttributes.ReparsePoint,
             };
             foreach (var entry in new System.IO.DirectoryInfo(root).EnumerateFileSystemInfos("*", options))
             {

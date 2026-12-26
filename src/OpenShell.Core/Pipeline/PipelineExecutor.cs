@@ -37,23 +37,23 @@ public sealed class PipelineExecutor
         Func<CommandContext, IAsyncEnumerable<IItem>, Task> defaultSink,
         CancellationToken ct = default)
     {
-        // 按 | 分段（不考虑引号内的 |，M2 简化：假设引号内无管道）。
-        var segments = SplitPipeline(line);
+        var segments = CommandLineSyntax.Pipeline(line);
         if (segments.Count <= 1)
             return false;
 
+        var ctx = ctxFactory();
         var nodes = new List<PipelineNode>(segments.Count);
         foreach (var seg in segments)
         {
-            var desc = ResolveSegmentCommand(seg);
+            var tokens = CommandLineSyntax.Words(seg, ctx.Variables);
+            var desc = tokens.Count == 0 ? null : _commands.Resolve(tokens[0].Value);
             if (desc is null)
                 throw new InvalidOperationException($"command not found in pipeline: {seg.Trim()}");
-            var args = ParseArgs(desc, seg);
+            var args = CommandArgumentBinder.BindWords(desc, tokens.Skip(1).ToArray(), ConvertValue);
             var instance = (ICommand)Activator.CreateInstance(desc.CommandType)!;
             nodes.Add(new PipelineNode(desc, instance, args));
         }
 
-        var ctx = ctxFactory();
         try
         {
             await ExecuteNodesAsync(nodes, ctx, defaultSink, ct);
@@ -148,19 +148,6 @@ public sealed class PipelineExecutor
         return true;
     }
 
-    private CommandDescriptor? ResolveSegmentCommand(string segment)
-    {
-        var tokens = SplitTokens(segment);
-        if (tokens.Count == 0) return null;
-        return _commands.Resolve(tokens[0]);
-    }
-
-    private object ParseArgs(CommandDescriptor desc, string segment)
-    {
-        var tokens = SplitTokens(segment);
-        return CommandArgumentBinder.Bind(desc, tokens.Skip(1).ToArray(), ConvertValue);
-    }
-
     private object? ConvertValue(Type targetType, string value)
     {
         if (targetType.IsValueType && Nullable.GetUnderlyingType(targetType) is { } underlying)
@@ -201,46 +188,6 @@ public sealed class PipelineExecutor
             return null;
         }
         return Convert.ChangeType(value, targetType);
-    }
-
-    private static List<string> SplitPipeline(string line)
-    {
-        // M2 简化：不处理引号内的 |。M3 再补完整词法分析。
-        var result = new List<string>();
-        var sb = new System.Text.StringBuilder();
-        var inQuote = false;
-        foreach (var ch in line)
-        {
-            if (ch == '"') inQuote = !inQuote;
-            if (ch == '|' && !inQuote)
-            {
-                result.Add(sb.ToString());
-                sb.Clear();
-            }
-            else
-                sb.Append(ch);
-        }
-        if (sb.Length > 0) result.Add(sb.ToString());
-        return result;
-    }
-
-    private static List<string> SplitTokens(string segment)
-    {
-        var result = new List<string>();
-        var inQuote = false;
-        var current = new System.Text.StringBuilder();
-        foreach (var ch in segment)
-        {
-            if (ch == '"') { inQuote = !inQuote; continue; }
-            if (char.IsWhiteSpace(ch) && !inQuote)
-            {
-                if (current.Length > 0) { result.Add(current.ToString()); current.Clear(); }
-                continue;
-            }
-            current.Append(ch);
-        }
-        if (current.Length > 0) result.Add(current.ToString());
-        return result;
     }
 
     private sealed record PipelineNode(CommandDescriptor Descriptor, ICommand Instance, object Args);

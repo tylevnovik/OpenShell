@@ -202,10 +202,10 @@ public sealed class GuiHost : OpenShell.IHost, IDisposable
         }
 
         // 单命令调度：解析命令名 + 参数 + 执行。
-        var parts = SplitArgs(line);
+        var parts = CommandLineSyntax.Words(line, _vars);
         if (parts.Count == 0) return;
 
-        var cmdName = parts[0];
+        var cmdName = parts[0].Value;
         var desc = _commands.Resolve(cmdName);
         if (desc is null)
         {
@@ -228,7 +228,7 @@ public sealed class GuiHost : OpenShell.IHost, IDisposable
         var argTokens = parts.Skip(1).ToArray();
         if (desc.SupportsShouldProcess)
         {
-            (argTokens, var whatIf, var confirm) = StripShouldProcessCommonParams(argTokens);
+            (argTokens, var whatIf, var confirm) = CommandLineSyntax.StripCommonParams(argTokens);
             if (_services.GetService(typeof(IShouldProcessService)) is ShouldProcessService sp)
             {
                 sp.WhatIfPreference = whatIf;
@@ -266,8 +266,8 @@ public sealed class GuiHost : OpenShell.IHost, IDisposable
         await ctx.Host.WriteItemsAsync(stream, ct);
     }
 
-    private static object ParseArgs(CommandDescriptor desc, string[] tokens)
-        => CommandArgumentBinder.Bind(desc, tokens, ConvertValue);
+    private static object ParseArgs(CommandDescriptor desc, CommandWord[] tokens)
+        => CommandArgumentBinder.BindWords(desc, tokens, ConvertValue);
 
     private static object? ConvertValue(Type targetType, string value)
     {
@@ -277,72 +277,13 @@ public sealed class GuiHost : OpenShell.IHost, IDisposable
             return ConvertValue(underlying, value);
         }
         if (targetType == typeof(string)) return value;
+        if (targetType == typeof(string[])) return value.Split(',');
         if (targetType == typeof(bool)) return bool.TryParse(value, out var b) ? b : value.Equals("true", StringComparison.OrdinalIgnoreCase);
         if (targetType == typeof(int)) return int.Parse(value);
         if (targetType == typeof(long)) return long.Parse(value);
         if (targetType == typeof(ItemPath)) return ItemPath.Parse(value);
         if (targetType.IsEnum) return Enum.Parse(targetType, value, ignoreCase: true);
         return Convert.ChangeType(value, targetType);
-    }
-
-    private static List<string> SplitArgs(string line)
-    {
-        var result = new List<string>();
-        var inQuote = false;
-        var current = new System.Text.StringBuilder();
-        foreach (var ch in line)
-        {
-            if (ch == '"') { inQuote = !inQuote; continue; }
-            if (char.IsWhiteSpace(ch) && !inQuote)
-            {
-                if (current.Length > 0) { result.Add(current.ToString()); current.Clear(); }
-                continue;
-            }
-            current.Append(ch);
-        }
-        if (current.Length > 0) result.Add(current.ToString());
-        return result;
-    }
-
-    /// <summary>
-    /// ADR-0049 §11.2: strip <c>-WhatIf</c> / <c>-Confirm</c> (and their short aliases <c>-wi</c> /
-    /// <c>-cf</c>) from the token stream. These are common parameters handled by the host, not the
-    /// command. Case-insensitive per ADR-0049 §11. Returns the remaining tokens plus the parsed flags.
-    /// </summary>
-    private static (string[] remaining, bool whatIf, bool confirm) StripShouldProcessCommonParams(string[] tokens)
-    {
-        var remaining = new List<string>(tokens.Length);
-        var whatIf = false;
-        var confirm = false;
-        foreach (var t in tokens)
-        {
-            if (t.Equals("-WhatIf", StringComparison.OrdinalIgnoreCase)
-                || t.Equals("-wi", StringComparison.OrdinalIgnoreCase))
-            {
-                whatIf = true;
-                continue;
-            }
-            if (t.Equals("-Confirm", StringComparison.OrdinalIgnoreCase)
-                || t.Equals("-cf", StringComparison.OrdinalIgnoreCase))
-            {
-                confirm = true;
-                continue;
-            }
-            if (t.StartsWith("-WhatIf:", StringComparison.OrdinalIgnoreCase))
-            {
-                whatIf = !t.EndsWith(":$false", StringComparison.OrdinalIgnoreCase)
-                         && !t.EndsWith(":false", StringComparison.OrdinalIgnoreCase);
-                continue;
-            }
-            if (t.StartsWith("-Confirm:", StringComparison.OrdinalIgnoreCase))
-            {
-                confirm = !t.EndsWith(":$false", StringComparison.OrdinalIgnoreCase)
-                          && !t.EndsWith(":false", StringComparison.OrdinalIgnoreCase);
-                continue;
-            }
-            remaining.Add(t);
-        }
-        return (remaining.ToArray(), whatIf, confirm);
     }
 
     /// <inheritdoc />

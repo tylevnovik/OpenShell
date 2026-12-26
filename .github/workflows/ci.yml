@@ -27,6 +27,13 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Windows Rust toolchain
+        if: matrix.os == 'windows-latest'
+        run: |
+          rustup show active-toolchain
+          rustc -Vv
+          cargo fmt --all -- --check
+
       - name: Restore
         run: dotnet restore OpenShell.slnx
 
@@ -44,6 +51,14 @@ jobs:
         env:
           # Registry Provider tests 仅在 Windows 跑；其他平台自动跳过 (per ADR-0033 §6)。
           OPENSHELL_CI: 'true'
+
+      - name: Native desktop and workspace tests
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          cargo test --locked --release --workspace --all-features
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --release --workspace --all-features --all-targets -- -D warnings
 
       - name: Upload test results
         if: always()
@@ -114,12 +129,12 @@ jobs:
           dotnet test tests/OpenShell.Providers.Remote.Tests/OpenShell.Providers.Remote.Tests.csproj
           --configuration Release
           --no-build
-          --filter "FullyQualifiedName~SftpIntegrationTests"
           --logger "trx;LogFileName=sftp-integration.trx"
           --results-directory ./TestResults
         env:
           OPENSHELL_TEST_SFTP_HOST: localhost
           OPENSHELL_TEST_SFTP_PORT: '2222'
+          OPENSHELL_TEST_SFTP_ROOT: /upload
           OPENSHELL_TEST_SFTP_USER: osuser
           OPENSHELL_TEST_SFTP_PASSWORD: ospass
 

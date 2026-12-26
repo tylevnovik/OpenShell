@@ -35,6 +35,10 @@ public sealed record OperationJournalEntry
     /// <summary>是否已被 Undo 标记。Per ADR-0020 §8 (Undo 时标记, Redo 时取消标记)。</summary>
     public bool IsUndone { get; init; }
 
+    /// <summary>只关联本次移入回收区的记录。同一路径可存在多个版本。</summary>
+    internal bool Restores(Guid id) => Undo?.UndoOperation == "restore-from-trash" &&
+        Undo.UndoParameters.TryGetValue("trashId", out var value) && Guid.TryParse(value, out var key) && key == id;
+
     /// <summary>Optional payload (e.g. original bytes for content restore).</summary>
     [JsonIgnore]
     public object? ReversePayload { get; init; }

@@ -17,7 +17,7 @@ public sealed class FileSystemProvider :
     IContainerProvider,
     INavigationProvider,
     IContentProvider,
-    IContentWriterProvider,
+    IExclusiveContentWriterProvider,
     IPropertyProvider,
     IItemMutatorProvider,
     IDriveProvider
@@ -93,9 +93,12 @@ public sealed class FileSystemProvider :
                 yield return ToItem(info, childPath);
             }
 
-            if (options.Recurse && isDirectory && (options.MaxDepth < 0 || options.MaxDepth > 0))
+            // 目录链接本身可以展示，但不自动跟随链接递归读取其目标。
+            if (options.Recurse && isDirectory && options.MaxDepth != 0 &&
+                (info.Attributes & FileAttributes.ReparsePoint) == 0)
             {
-                await foreach (var sub in GetChildrenAsync(childPath, options, cancellationToken).ConfigureAwait(false))
+                var nested = options.MaxDepth < 0 ? options : options with { MaxDepth = options.MaxDepth - 1 };
+                await foreach (var sub in GetChildrenAsync(childPath, nested, cancellationToken).ConfigureAwait(false))
                     yield return sub;
             }
         }
@@ -121,6 +124,12 @@ public sealed class FileSystemProvider :
     // ---- IContentWriterProvider (ADR-0007) ----
 
     public ValueTask<Stream> OpenWriteAsync(ItemPath path, CancellationToken cancellationToken = default)
+        => OpenWriter(path, FileMode.Create, cancellationToken);
+
+    public ValueTask<Stream> OpenNewWriteAsync(ItemPath path, CancellationToken cancellationToken = default)
+        => OpenWriter(path, FileMode.CreateNew, cancellationToken);
+
+    private static ValueTask<Stream> OpenWriter(ItemPath path, FileMode mode, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var fsPath = ToFsPath(path);
@@ -128,7 +137,7 @@ public sealed class FileSystemProvider :
         if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir))
             Directory.CreateDirectory(dir);
 
-        return ValueTask.FromResult<Stream>(new FileStream(fsPath, FileMode.Create, FileAccess.Write, FileShare.None,
+        return ValueTask.FromResult<Stream>(new FileStream(fsPath, mode, FileAccess.Write, FileShare.None,
             bufferSize: 81920, useAsync: true));
     }
 

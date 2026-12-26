@@ -56,7 +56,7 @@ public sealed class ZipArchiveProvider :
         using var zip = ZipFile.OpenRead(archivePath);
 
         // 直接 entry 命中：文件或目录 entry（目录 entry 通常以 '/' 结尾）。
-        var directEntry = zip.GetEntry(entryPath);
+        var directEntry = entryPath.Length == 0 ? null : zip.GetEntry(entryPath);
         if (directEntry is not null)
             return ValueTask.FromResult<IItem?>(ToItem(path, directEntry));
 
@@ -502,17 +502,20 @@ public sealed class ZipArchiveProvider :
     /// </summary>
     private static (string archivePath, string entryPath) SplitPath(ItemPath path)
     {
-        var internalPath = path.InternalPath.TrimStart('/');
-        var idx = internalPath.IndexOf(ArchiveExtension, StringComparison.OrdinalIgnoreCase);
-        if (idx < 0)
-            return (internalPath, "");
-
-        var afterZip = idx + ArchiveExtension.Length;
-        var archivePath = internalPath[..afterZip];
-        var entryPath = afterZip < internalPath.Length && internalPath[afterZip] == '/'
-            ? internalPath[(afterZip + 1)..]
-            : "";
-        return (archivePath, entryPath);
+        // 保留 Unix 根目录与 UNC 前缀。只在完整路径段的末尾切分归档文件名。
+        var value = path.InternalPath;
+        for (var start = 0; start < value.Length;)
+        {
+            var index = value.IndexOf(ArchiveExtension, start, StringComparison.OrdinalIgnoreCase);
+            if (index < 0) break;
+            start = index + ArchiveExtension.Length;
+            if (start == value.Length) return (value, "");
+            if (value[start] != '/') continue;
+            var archive = value[..start];
+            if (!Directory.Exists(archive))
+                return (archive, value[(start + 1)..]);
+        }
+        return (value, "");
     }
 
     /// <summary>规范化 entry path 为 zip 内部目录 entry 形式（末尾 '/'）。</summary>

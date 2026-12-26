@@ -18,7 +18,6 @@ namespace OpenShell.Preview;
 public sealed class CodePreviewer : IPreviewer
 {
     private const int MaxPreviewLines = 200;
-    private const long MaxFileSize = 1 * 1024 * 1024; // 1MB
 
     // ANSI 转义码 (per ECMA-48): GUI 端可选择剥离或解析为 Run 颜色。
     private const string EscKeyword = "\x1b[31m";  // 红
@@ -111,32 +110,12 @@ public sealed class CodePreviewer : IPreviewer
 
         var ext = GetExtension(item.Path);
         var language = LanguageMap[ext];
-        var truncated = item.Size is { } size && size > MaxFileSize;
-
-        Stream stream = await _openRead(item.Path, ct).ConfigureAwait(false);
-        try
-        {
-            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: true, bufferSize: 4096, leaveOpen: true);
-            var sb = new StringBuilder();
-            var previewLines = 0;
-            var totalLines = 0;
-            string? line;
-            while ((line = await reader.ReadLineAsync(ct).ConfigureAwait(false)) is not null)
-            {
-                totalLines++;
-                if (previewLines < MaxPreviewLines)
-                {
-                    if (previewLines > 0) sb.Append('\n');
-                    sb.Append(HighlightLine(line, language));
-                    previewLines++;
-                }
-            }
-            return new PreviewViewModel.Code(sb.ToString(), language, totalLines, truncated);
-        }
-        finally
-        {
-            await stream.DisposeAsync().ConfigureAwait(false);
-        }
+        ct.ThrowIfCancellationRequested();
+        await using var stream = await _openRead(item.Path, ct).ConfigureAwait(false);
+        var result = await PreviewTextReader.ReadAsync(stream, options, item.Size, MaxPreviewLines,
+            line => HighlightLine(line, language), ct).ConfigureAwait(false);
+        if (result is null) return new PreviewViewModel.NotSupported("Binary file");
+        return new PreviewViewModel.Code(result.Content, language, result.Lines, result.Truncated);
     }
 
     /// <summary>

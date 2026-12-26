@@ -15,3 +15,9 @@ public interface IContentWriterProvider
     /// <summary>Whether the path can be written to (e.g. exists and is not read-only).</summary>
     ValueTask<bool> CanWriteAsync(ItemPath path, CancellationToken cancellationToken = default);
 }
+
+/// <summary>支持独占创建内容的提供程序。若文件已存在，打开必须失败且不得修改原内容。</summary>
+public interface IExclusiveContentWriterProvider : IContentWriterProvider
+{
+    ValueTask<Stream> OpenNewWriteAsync(ItemPath path, CancellationToken cancellationToken = default);
+}

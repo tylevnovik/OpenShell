@@ -2,6 +2,7 @@
   <Folder Name="/src/">
     <Project Path="src/OpenShell.Cli.Host/OpenShell.Cli.Host.csproj" />
     <Project Path="src/OpenShell.Core/OpenShell.Core.csproj" />
+    <Project Path="src/OpenShell.Gui.Compat/OpenShell.Gui.Compat.csproj" />
     <Project Path="src/OpenShell.Gui.Host/OpenShell.Gui.Host.csproj" />
     <Project Path="src/OpenShell.Providers.Archive/OpenShell.Providers.Archive.csproj" />
     <Project Path="src/OpenShell.Providers.FileSystem/OpenShell.Providers.FileSystem.csproj" />

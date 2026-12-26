@@ -1,15 +1,13 @@
 using OpenShell.Items;
 using OpenShell.Paths;
-using SixLabors.ImageSharp;
-using SixLabors.ImageSharp.Formats.Png;
-using SixLabors.ImageSharp.Processing;
+using SkiaSharp;
 
 namespace OpenShell.Preview;
 
 /// <summary>
 /// 图片预览器。Per ADR-0030 §2。
 /// 支持格式: PNG / JPEG / GIF / BMP / WEBP (per ADR-0030 §2)。
-/// IH-009: 引入 <c>SixLabors.ImageSharp</c> (纯托管, 无原生二进制) 解码上述全部格式,
+/// IH-009: 使用 <c>SkiaSharp</c> 解码上述全部格式,
 /// 统一转码为 PNG 字节交给 GUI; SVG 仍需矢量渲染引擎, 显式返回 NotSupported。
 /// 实现要点:
 /// <list type="bullet">
@@ -62,7 +60,7 @@ public sealed class ImagePreviewer : IPreviewer
     {
         if (!CanPreview(item)) return null;
 
-        // SVG 需要矢量渲染引擎 (ImageSharp 不解码 SVG), 明确降级而非静默失败。
+        // SVG 需要矢量渲染引擎 , 明确降级而非静默失败。
         if (GetExtension(item.Path).Equals(".svg", StringComparison.OrdinalIgnoreCase))
         {
             return new PreviewViewModel.NotSupported("SVG preview is not supported (vector rendering not available).");
@@ -94,38 +92,38 @@ public sealed class ImagePreviewer : IPreviewer
 
         try
         {
-            using var image = Image.Load(bytes);
+            // 先读文件头。压缩字节上限无法防止超大尺寸带来的内存放大。
+            using var encoded = SKData.CreateCopy(bytes);
+            using var codec = SKCodec.Create(encoded);
+            if (codec is null || !CanAllocate(codec.Info.Width, codec.Info.Height))
+                return new PreviewViewModel.NotSupported("Invalid image or pixel count exceeds preview limit.");
             ct.ThrowIfCancellationRequested();
-
-            // 安全缩略: 最长边超过上限时按比例缩放, 控制解码后内存与渲染开销。
-            var longest = Math.Max(image.Width, image.Height);
-            if (longest > MaxEdgePixels)
-            {
-                var target = new Size(
-                    Math.Max(1, (int)Math.Round(image.Width * (MaxEdgePixels / (double)longest))),
-                    Math.Max(1, (int)Math.Round(image.Height * (MaxEdgePixels / (double)longest))));
-                image.Mutate(ctx => ctx.Resize(new ResizeOptions
-                {
-                    Size = target,
-                    Mode = ResizeMode.Max,
-                    Sampler = KnownResamplers.Lanczos3,
-                }));
-            }
-
-            using var outStream = new MemoryStream();
-            image.Save(outStream, new PngEncoder());
-            return new PreviewViewModel.Image(outStream.ToArray(), image.Width, image.Height);
+            var info = new SKImageInfo(codec.Info.Width, codec.Info.Height, SKColorType.Bgra8888, SKAlphaType.Premul);
+            using var bitmap = new SKBitmap(info);
+            if (codec.GetPixels(info, bitmap.GetPixels()) != SKCodecResult.Success)
+                return new PreviewViewModel.NotSupported("Unable to decode the first image frame.");
+            ct.ThrowIfCancellationRequested();
+            var longest = Math.Max(info.Width, info.Height);
+            var scale = Math.Min(1, MaxEdgePixels / (double)longest);
+            var target = new SKImageInfo(Math.Max(1, (int)Math.Round(info.Width * scale)),
+                Math.Max(1, (int)Math.Round(info.Height * scale)));
+            using var scaled = scale < 1 ? bitmap.Resize(target, SKFilterQuality.High) : null;
+            if (scale < 1 && scaled is null)
+                return new PreviewViewModel.NotSupported("Unable to resize preview.");
+            using var png = (scaled ?? bitmap).Encode(SKEncodedImageFormat.Png, 100);
+            return png is null
+                ? new PreviewViewModel.NotSupported("Unable to encode preview.")
+                : new PreviewViewModel.Image(png.ToArray(), target.Width, target.Height);
         }
-        catch (OperationCanceledException)
+        catch (Exception ex) when (ex is ArgumentException or InvalidOperationException or NotSupportedException)
         {
-            throw;
-        }
-        catch (Exception ex) when (ex is ImageFormatException or NotSupportedException)
-        {
-            // 无法识别 / 损坏: 明确降级并给出原因, 不向调用方抛异常。
             return new PreviewViewModel.NotSupported($"Unable to decode image: {ex.Message}");
         }
     }
+
+    // 限制 BGRA 解码缓冲区为 128 MiB。乘法前扩宽，避免尺寸乘积溢出。
+    internal static bool CanAllocate(int width, int height) =>
+        width > 0 && height > 0 && (long)width * height <= 32L * 1024 * 1024;
 
     private static string GetExtension(ItemPath path)
     {

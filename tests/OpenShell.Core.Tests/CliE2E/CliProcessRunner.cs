@@ -51,6 +51,7 @@ public static class CliProcessRunner
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             RedirectStandardInput = standardInput is not null,
+            StandardInputEncoding = standardInput is null ? null : new UTF8Encoding(false),
             StandardOutputEncoding = Encoding.UTF8,
             StandardErrorEncoding = Encoding.UTF8,
             CreateNoWindow = true,
@@ -61,8 +62,11 @@ public static class CliProcessRunner
 
         // 始终加 --noprofile（等价 PS 参考的 pwsh -noprofile），避免 profile 副作用。
         psi.ArgumentList.Add("--noprofile");
-        psi.ArgumentList.Add("--execution-policy");
-        psi.ArgumentList.Add("Bypass");
+        if (!args.Contains("--desktop-bridge"))
+        {
+            psi.ArgumentList.Add("--execution-policy");
+            psi.ArgumentList.Add("Bypass");
+        }
 
         foreach (var arg in args)
             psi.ArgumentList.Add(arg);
@@ -135,7 +139,7 @@ public static class CliProcessRunner
     /// Windows 为 openshell-cli.exe，Linux/macOS 为无扩展名 apphost（D-701）。
     /// 从测试程序集目录向上搜索 artifacts 目录。
     /// </summary>
-    private static string ResolveCliExePath()
+    internal static string ResolveCliExePath()
     {
         var exeName = OperatingSystem.IsWindows() ? "openshell-cli.exe" : "openshell-cli";
         var dir = AppContext.BaseDirectory;
@@ -145,13 +149,14 @@ public static class CliProcessRunner
             var candidate = Path.Combine(dir, "artifacts", "bin", "OpenShell");
             if (Directory.Exists(candidate))
             {
-                var debugExe = Path.Combine(candidate, "Debug", exeName);
-                if (File.Exists(debugExe)) return debugExe;
-                var releaseExe = Path.Combine(candidate, "Release", exeName);
-                if (File.Exists(releaseExe)) return releaseExe;
+                var configuration = typeof(CliProcessRunner).Assembly
+                    .GetCustomAttributes(typeof(System.Reflection.AssemblyConfigurationAttribute), false)
+                    .Cast<System.Reflection.AssemblyConfigurationAttribute>().Single().Configuration;
+                var binary = Path.Combine(candidate, configuration, exeName);
+                if (File.Exists(binary)) return binary;
                 // 目录存在但可执行文件未找到，抛出明确错误。
                 throw new FileNotFoundException(
-                    $"artifacts/bin/OpenShell/ exists but {exeName} not found in Debug or Release. " +
+                    $"artifacts/bin/OpenShell/ exists but {exeName} not found in {configuration}. " +
                     $"Run 'dotnet build OpenShell.slnx' first.");
             }
             var parent = Directory.GetParent(dir);

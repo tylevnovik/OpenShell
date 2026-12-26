@@ -1,0 +1,25 @@
+[workspace]
+resolver = "3"
+members = ["src/OpenShell.Desktop", "src/OpenShell.Workspace"]
+default-members = ["src/OpenShell.Desktop"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0-alpha"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+tempfile = "3"
+
+[patch.crates-io]
+gpui_renderer_d3d11 = { git = "https://github.com/tylevnovik/gpui-liquid-glass", rev = "4c9e81a7bb391a36c606c1989d97b6154fb0593a" }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+opt-level = 2
+strip = "debuginfo"

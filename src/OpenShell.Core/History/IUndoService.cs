@@ -48,6 +48,10 @@ public interface IUndoService
     /// <returns>最后被重做的条目; 无可重做时返回 null。</returns>
     Task<OperationJournalEntry?> RedoAsync(int steps = 1, CancellationToken ct = default);
 
+    /// <summary>独立还原一条回收记录，保留其余撤销历史。</summary>
+    Task RestoreTrashAsync(Guid trashId, CancellationToken ct = default)
+        => throw new NotSupportedException("Selective restore is not supported.");
+
     /// <summary>清空 Undo/Redo 双栈。</summary>
     void Clear();
 }

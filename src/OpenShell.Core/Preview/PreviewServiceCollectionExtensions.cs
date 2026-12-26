@@ -66,7 +66,7 @@ public static class PreviewServiceCollectionExtensions
             new TextPreviewer(CreateOpenRead(sp.GetRequiredService<IProviderRegistry>())));
 
         // ---- IPreviewService: 聚合所有 IPreviewer (DI 自动收集 IEnumerable<IPreviewer>) ----
-        services.AddSingleton<IPreviewService, PreviewService>();
+        services.AddSingleton<IPreviewService>(sp => new PreviewService(sp.GetServices<IPreviewer>().ToArray()));
 
         // ---- LruPreviewCache (per ADR-0030 §3: LRU 1000, SHA256 key, 磁盘持久化) ----
         services.AddSingleton<LruPreviewCache>(sp =>
