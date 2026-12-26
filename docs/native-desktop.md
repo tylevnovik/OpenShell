@@ -1,12 +1,12 @@
 # OpenShell 原生工作台
 
-适用于 **Windows x64 · 0.1.0-alpha**。窗口、文件列表、预览和命令面板由 Rust 与 [GPUI Liquid Glass](https://github.com/tylevnovik/gpui-liquid-glass) 绘制。命令引擎随包提供。使用便携版无需安装 SDK。
+适用于 **Windows x64 · 0.1.0-alpha.2**。窗口、文件列表、预览和命令面板由 Rust 与 [GPUI Liquid Glass](https://github.com/tylevnovik/gpui-liquid-glass) 绘制。命令引擎随包提供。使用便携版无需安装 SDK。
 
 ![工作台左侧的常用位置、中间的文件列表、右侧的目录统计与底部命令行](screenshots/native-workspace.png)
 
 ## 第一次使用
 
-1. 完整解压 `openshell-0.1.0-alpha-win-x64.zip`，双击 `openshell-gui.exe`。把 `openshell-cli.exe` 留在同一目录。原生窗口从这里启动命令引擎。
+1. 完整解压 `openshell-0.1.0-alpha.2-win-x64.zip`，双击 `openshell-gui.exe`。把 `openshell-cli.exe` 留在同一目录。原生窗口从这里启动命令引擎。
 2. 按 **Ctrl+O** 选目录。也可以按 **Ctrl+L** 粘贴路径。输入目录会进入目录，输入普通文件会定位到父目录并选中它，输入 ZIP 会浏览包内内容。粘贴脚本路径不会运行脚本。
 3. 按 **Ctrl+F** 输入文件名的一部分，按 Enter 选中首项。筛选只作用于当前列表。需要找下层文件时按 **Ctrl+Shift+F**，搜索结果会显示所在目录。按 **Alt+↑** 退出搜索。
 4. 按空格查看内容，再按一次返回。**Ctrl+2** 切到网格，**Ctrl+1** 回列表。单击列标题可切换排序方向。窗口够宽时，右侧自动显示文件信息，**Alt+P** 控制详情栏。
@@ -120,4 +120,4 @@ python packaging/windows.py --verify-window --tar
 pwsh -File packaging/Test-NativeWindow.ps1 -ViaProject -OpenFile
 ```
 
-发布输出在 `artifacts/portable/`。验证下载时将 `Get-FileHash` 的 SHA-256 结果与相邻的 `.sha256` 文件对照。实现取舍与复测数据见 [ADR-0060](architecture/ADR-0060-native-desktop.md)、[审计](native-desktop-audit.md) 和 [任务清单](native-desktop-tasks.md)。
+从 [GitHub Release](https://github.com/tylevnovik/OpenShell/releases/tag/v0.1.0-alpha.2) 下载后，将 `Get-FileHash` 的 SHA-256 结果与同一版本的 [SHA256SUMS](https://github.com/tylevnovik/OpenShell/releases/download/v0.1.0-alpha.2/SHA256SUMS) 对照。本地打包输出在 `artifacts/portable/`，每个压缩包附有对应的 `.sha256` 文件。实现取舍与复测数据见 [ADR-0060](architecture/ADR-0060-native-desktop.md)、[审计](native-desktop-audit.md) 和 [任务清单](native-desktop-tasks.md)。

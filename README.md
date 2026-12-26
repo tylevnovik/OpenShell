@@ -2,9 +2,9 @@
 
 OpenShell combines a file workspace with a command shell that understands local folders, archives and remote providers. The Windows x64 desktop uses Rust, GPUI and [gpui-liquid-glass](https://github.com/tylevnovik/gpui-liquid-glass). The command engine supports modern `.osh` and PowerShell-compatible syntax.
 
-OpenShell 把文件管理和命令行放在同一个工作台里。Windows x64 默认启动 Rust 原生窗口，Linux、macOS 与 Windows ARM64 保留兼容界面。当前版本为 **0.1.0-alpha**。
+OpenShell 把文件管理和命令行放在同一个工作台里。Windows x64 默认启动 Rust 原生窗口，Linux、macOS 与 Windows ARM64 保留兼容界面。当前版本为 **0.1.0-alpha.2**。
 
-[Windows 使用指南](docs/native-desktop.md) · [原生桌面架构](docs/architecture/ADR-0060-native-desktop.md) · [测试与性能记录](docs/native-desktop-audit.md)
+[下载 Windows x64 便携版](https://github.com/tylevnovik/OpenShell/releases/download/v0.1.0-alpha.2/openshell-0.1.0-alpha.2-win-x64.zip) · [其他平台与校验文件](https://github.com/tylevnovik/OpenShell/releases/tag/v0.1.0-alpha.2) · [使用指南](docs/native-desktop.md) · [架构](docs/architecture/ADR-0060-native-desktop.md) · [测试与性能](docs/native-desktop-audit.md)
 
 ![OpenShell on Windows with tabs, folder details and the command bar](docs/screenshots/native-workspace.png)
 
@@ -36,7 +36,7 @@ Run `Get-Help about_security` inside the shell (from a repository checkout) for 
 
 ### Run a Windows x64 build
 
-Extract the **entire** portable ZIP and start `openshell-gui.exe`. Keep `openshell-cli.exe` in the same directory. The package includes the command runtime. Press `Ctrl+,` to switch to English, `Ctrl+O` to choose a folder and `F1` for shortcuts.
+Download the [Windows x64 ZIP](https://github.com/tylevnovik/OpenShell/releases/download/v0.1.0-alpha.2/openshell-0.1.0-alpha.2-win-x64.zip), extract the **entire** archive and start `openshell-gui.exe`. Keep `openshell-cli.exe` in the same directory. The package includes the command runtime. Press `Ctrl+,` to switch to English, `Ctrl+O` to choose a folder and `F1` for shortcuts.
 
 ### Build from source
 

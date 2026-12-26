@@ -4,7 +4,7 @@
     <Product>OpenShell</Product>
     <Authors>OpenShell</Authors>
     <Copyright>Copyright (c) 2026 OpenShell</Copyright>
-    <Version>0.1.0-alpha</Version>
+    <Version>0.1.0-alpha.2</Version>
 
     <TargetFramework>net8.0</TargetFramework>
     <LangVersion>latest</LangVersion>

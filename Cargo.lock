@@ -5078,7 +5078,7 @@ dependencies = [
 
 [[package]]
 name = "openshell-gui"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -5094,7 +5094,7 @@ dependencies = [
 
 [[package]]
 name = "openshell-workspace"
-version = "0.1.0-alpha"
+version = "0.1.0-alpha.2"
 dependencies = [
  "anyhow",
  "async-channel",
